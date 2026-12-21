@@ -143,6 +143,12 @@ struct Config {
     show_dash: bool,
     show_cpu: bool,
     show_gpu: bool,
+    show_min: bool,
+    show_vram: bool,
+    fps_warn: u32,
+    fps_bad: u32,
+    warn_color: (u8, u8, u8),
+    bad_color: (u8, u8, u8),
     separator: String,
 }
 
@@ -168,6 +174,12 @@ impl Default for Config {
             show_dash: true,
             show_cpu: true,
             show_gpu: true,
+            show_min: true,
+            show_vram: false,
+            fps_warn: 50,
+            fps_bad: 30,
+            warn_color: (255, 214, 10),
+            bad_color: (255, 69, 58),
             separator: "/".to_string(),
         }
     }
@@ -241,6 +253,12 @@ fn load_config() -> Config {
             "show_dash" => if let Some(v) = parse_bool(value) { cfg.show_dash = v; },
             "show_cpu" => if let Some(v) = parse_bool(value) { cfg.show_cpu = v; },
             "show_gpu" => if let Some(v) = parse_bool(value) { cfg.show_gpu = v; },
+            "show_min" => if let Some(v) = parse_bool(value) { cfg.show_min = v; },
+            "show_vram" => if let Some(v) = parse_bool(value) { cfg.show_vram = v; },
+            "fps_warn" => if let Ok(v) = value.parse() { cfg.fps_warn = v; },
+            "fps_bad" => if let Ok(v) = value.parse() { cfg.fps_bad = v; },
+            "warn_color" => if let Some(v) = parse_color(value) { cfg.warn_color = v; },
+            "bad_color" => if let Some(v) = parse_color(value) { cfg.bad_color = v; },
             "separator" => cfg.separator = value.to_string(),
             _ => {}
         }
@@ -261,6 +279,7 @@ fn config() -> &'static Mutex<Config> {
 
 static TARGET_PID: AtomicU32 = AtomicU32::new(0);
 static FPS_TENTHS: AtomicU32 = AtomicU32::new(0);
+static MIN_TENTHS: AtomicU32 = AtomicU32::new(0);
 static LAST_FRAME_QPC: AtomicU64 = AtomicU64::new(0);
 static QPC_FREQ: AtomicU64 = AtomicU64::new(0);
 static VISIBLE: AtomicBool = AtomicBool::new(true);
@@ -374,31 +393,52 @@ unsafe extern "system" fn on_event(record: *mut EVENT_RECORD) {
             }
             stamps.push_back(ts);
         }
-        // Prune every chain to the last second and publish the busiest
-        // chain's FPS (the main view; extra UI/video chains run slower
+        // Keep 2 s of stamps per chain; FPS and the min come from the
+        // last second of the
+        // busiest chain (the main view; extra UI/video chains run slower
         // or at the same rate, never faster than the main view for long).
-        let mut best_fps10: u32 = 0;
         c.chains.retain(|_, stamps| {
             while let Some(&front) = stamps.front() {
-                if ts.saturating_sub(front) > freq {
+                if ts.saturating_sub(front) > freq * 2 {
                     stamps.pop_front();
                 } else {
                     break;
                 }
             }
-            if stamps.len() >= 2 {
-                let first = *stamps.front().unwrap();
-                let span = ts - first;
-                if span >= freq / 4 {
-                    let fps10 = ((stamps.len() as u128 - 1) * freq as u128 * 10 / span as u128) as u32;
-                    if fps10 > best_fps10 { best_fps10 = fps10; }
-                }
-            }
             !stamps.is_empty()
         });
-        if best_fps10 > 0 {
+        let mut best: Option<(u32, &VecDeque<u64>)> = None;
+        for stamps in c.chains.values() {
+            let recent: Vec<u64> = stamps.iter().copied().filter(|&t| ts - t <= freq).collect();
+            if recent.len() >= 2 {
+                let span = ts - recent[0];
+                if span >= freq / 4 {
+                    let fps10 = ((recent.len() as u128 - 1) * freq as u128 * 10 / span as u128) as u32;
+                    if best.map_or(true, |(b, _)| fps10 > b) {
+                        best = Some((fps10, stamps));
+                    }
+                }
+            }
+        }
+        if let Some((best_fps10, stamps)) = best {
             FPS_TENTHS.store(best_fps10.min(100_000), Ordering::Relaxed);
             LAST_FRAME_QPC.store(qpc_now(), Ordering::Relaxed);
+            // Min FPS, Steam-style: the slowest single frame in the
+            // sliding last second, expressed as FPS (what the rate
+            // would be if every frame were that slow). Recomputed on
+            // every present event, so a hitch shows immediately and
+            // clears a second later.
+            let stamps: Vec<u64> = stamps.iter().copied().collect();
+            let worst = stamps.windows(2)
+                .filter(|w| ts - w[1] <= freq)
+                .map(|w| w[1] - w[0])
+                .max();
+            if let Some(worst) = worst {
+                if worst > 0 {
+                    let min10 = (freq as u128 * 10 / worst as u128) as u32;
+                    MIN_TENTHS.store(min10.min(100_000), Ordering::Relaxed);
+                }
+            }
         }
     }
 }
@@ -592,7 +632,7 @@ fn create_font(cfg: &Config, scale: i32) -> HFONT {
     }
 }
 
-fn measure_text(cfg: &Config, chars: &[(char, bool)]) -> (i32, i32, i32, i32, i32) {
+fn measure_text(cfg: &Config, chars: &[(char, u8)]) -> (i32, i32, i32, i32, i32) {
     // Returns (window width, window height, fixed digit advance, pad_x, pad_y), unscaled.
     let font = create_font(cfg, 1);
     if font.is_invalid() {
@@ -630,21 +670,21 @@ fn char_factor(ch: char) -> f32 {
     // Separators and their surrounding spaces take less room than a digit.
     match ch {
         ' ' => 0.5,
-        '/' | '|' | '·' | '•' | '-' => 0.6,
+        '/' | '|' | '·' | '•' | '-' | '[' | ']' => 0.6,
         _ => 1.0,
     }
 }
 
-fn draw_fixed_text(dc: HDC, chars: &[(char, bool)], pad_x: i32, pad_y: i32, advance: i32, separators_only: bool) {
+fn draw_fixed_text(dc: HDC, chars: &[(char, u8)], pad_x: i32, pad_y: i32, advance: i32, kind: u8) {
     // Centered in a field at least 5 digit cells wide, so the panel never
     // resizes when the digit count changes.
     let text_cells: f32 = chars.iter().map(|(c, _)| char_factor(*c)).sum();
     let start = pad_x as f32 + (5.0 - text_cells).max(0.0) * advance as f32 / 2.0;
     unsafe {
         let mut cursor = start;
-        for (ch, is_sep) in chars.iter().copied() {
+        for (ch, ch_kind) in chars.iter().copied() {
             let cell = advance as f32 * char_factor(ch);
-            if is_sep == separators_only && ch != ' ' {
+            if ch_kind == kind && ch != ' ' {
                 let wch = [ch as u16];
                 let mut size = SIZE::default();
                 let _ = GetTextExtentPoint32W(dc, &wch, &mut size);
@@ -665,23 +705,50 @@ fn mask_alpha(dib: &Dib) -> Vec<u32> {
     }).collect()
 }
 
-fn expand_separator(text: &str, cfg: &Config) -> Vec<(char, bool)> {
-    // U+E001 marks where the configured separator goes; flagged chars are
-    // drawn dimmer than the values.
+fn expand_separator(text: &str, cfg: &Config) -> Vec<(char, u8)> {
+    // U+E001 marks where the configured separator goes (kind 1, drawn
+    // dimmer); U+E002..U+E003 wrap the FPS digits (kind 2, colored by
+    // the fps_warn/fps_bad thresholds); U+E004..U+E005 wrap the min FPS
+    // bracket (kind 3, drawn dimmer). Everything else is kind 0.
     let mut out = Vec::new();
+    let mut in_fps = false;
+    let mut in_low = false;
     for ch in text.chars() {
-        if ch == '\u{E001}' {
-            if cfg.separator.is_empty() {
-                // " <sep> " collapses to a single space.
-                if out.last() == Some(&(' ', false)) { out.pop(); }
-            } else {
-                out.extend(cfg.separator.chars().map(|c| (c, true)));
+        match ch {
+            '\u{E002}' => in_fps = true,
+            '\u{E003}' => in_fps = false,
+            '\u{E004}' => in_low = true,
+            '\u{E005}' => in_low = false,
+            '\u{E001}' => {
+                if cfg.separator.is_empty() {
+                    // " <sep> " collapses to a single space.
+                    if out.last() == Some(&(' ', 0)) { out.pop(); }
+                } else {
+                    out.extend(cfg.separator.chars().map(|c| (c, 1)));
+                }
             }
-        } else {
-            out.push((ch, false));
+            _ => out.push((ch, if in_fps { 2 } else if in_low { 3 } else { 0 })),
         }
     }
     out
+}
+
+fn fps_color(text: &str, cfg: &Config) -> (u8, u8, u8) {
+    // The FPS digits sit between the U+E002/U+E003 markers.
+    let digits: String = text
+        .split('\u{E002}').nth(1)
+        .and_then(|rest| rest.split('\u{E003}').next())
+        .unwrap_or("")
+        .chars().filter(|c| c.is_ascii_digit()).collect();
+    if let Ok(fps) = digits.parse::<u32>() {
+        if cfg.fps_bad > 0 && fps < cfg.fps_bad {
+            return cfg.bad_color;
+        }
+        if cfg.fps_warn > 0 && fps < cfg.fps_warn {
+            return cfg.warn_color;
+        }
+    }
+    cfg.color
 }
 
 fn render_text(hwnd: HWND, text: &str, cfg: &Config, x: i32, y: i32) -> Option<(i32, i32)> {
@@ -694,13 +761,15 @@ fn render_text(hwnd: HWND, text: &str, cfg: &Config, x: i32, y: i32) -> Option<(
     if font.is_invalid() { return None; }
     let fill_mask = Dib::new(sw, sh)?;
     let sep_mask = Dib::new(sw, sh)?;
+    let fps_mask = Dib::new(sw, sh)?;
+    let low_mask = Dib::new(sw, sh)?;
 
     unsafe {
-        for (mask, separators_only) in [(&fill_mask, false), (&sep_mask, true)] {
+        for (mask, kind) in [(&fill_mask, 0u8), (&sep_mask, 1), (&fps_mask, 2), (&low_mask, 3)] {
             let old = SelectObject(mask.dc, font);
             let _ = SetBkMode(mask.dc, TRANSPARENT);
             let _ = SetTextColor(mask.dc, COLORREF(0x00ffffff));
-            draw_fixed_text(mask.dc, &chars, pad_x * SCALE, pad_y * SCALE, advance * SCALE, separators_only);
+            draw_fixed_text(mask.dc, &chars, pad_x * SCALE, pad_y * SCALE, advance * SCALE, kind);
             let _ = SelectObject(mask.dc, old);
         }
     }
@@ -708,12 +777,19 @@ fn render_text(hwnd: HWND, text: &str, cfg: &Config, x: i32, y: i32) -> Option<(
 
     let fill_alpha = mask_alpha(&fill_mask);
     let sep_alpha = mask_alpha(&sep_mask);
+    let fps_alpha = mask_alpha(&fps_mask);
+    let low_alpha = mask_alpha(&low_mask);
+    let fps_col = fps_color(text, cfg);
 
     // Composite at supersampled resolution with proper alpha-over blending.
     let mut hi = vec![0u32; (sw * sh) as usize];
     let opacity = cfg.opacity as u32;
     for i in 0..hi.len() {
-        let fa = (fill_alpha[i] + sep_alpha[i] * 45 / 100) * cfg.text_alpha as u32 / 255;
+        let fill_a = fill_alpha[i] * cfg.text_alpha as u32 / 255;
+        let sep_a = sep_alpha[i] * 45 / 100 * cfg.text_alpha as u32 / 255;
+        let fps_a = fps_alpha[i] * cfg.text_alpha as u32 / 255;
+        let low_a = low_alpha[i] * 75 / 100 * cfg.text_alpha as u32 / 255;
+        let fa = (fill_a + sep_a + fps_a + low_a).min(255);
         // Rounded black panel under the bare number.
         let panel_a = {
             let px = (i as i32 % sw) as f32 + 0.5;
@@ -732,12 +808,13 @@ fn render_text(hwnd: HWND, text: &str, cfg: &Config, x: i32, y: i32) -> Option<(
         if alpha == 0 { continue; }
         let under_weight = under_a * (255 - fa) / 255;
         let under_color = cfg.panel_color;
-        let premul = |fill: u8, under: u8| -> u32 {
-            (fill as u32 * fa + under as u32 * under_weight) / 255 * opacity / 255
+        let premul = |fill: u8, fps_fill: u8, under: u8| -> u32 {
+            ((fill as u32 * (fill_a + sep_a + low_a) + fps_fill as u32 * fps_a) / 255
+                + under as u32 * under_weight / 255) * opacity / 255
         };
-        let r = premul(cfg.color.0, under_color.0);
-        let g = premul(cfg.color.1, under_color.1);
-        let b = premul(cfg.color.2, under_color.2);
+        let r = premul(cfg.color.0, fps_col.0, under_color.0);
+        let g = premul(cfg.color.1, fps_col.1, under_color.1);
+        let b = premul(cfg.color.2, fps_col.2, under_color.2);
         let a = alpha * opacity / 255;
         hi[i] = (a << 24) | (r << 16) | (g << 8) | b;
     }
@@ -832,6 +909,9 @@ struct Metrics {
     gpu_query: isize,
     gpu_counter: isize,
     gpu: Option<u32>,
+    vram_query: isize,
+    vram_counter: isize,
+    vram_gb: Option<f64>,
 }
 
 static METRICS: Mutex<Metrics> = Mutex::new(Metrics {
@@ -843,6 +923,9 @@ static METRICS: Mutex<Metrics> = Mutex::new(Metrics {
     gpu_query: 0,
     gpu_counter: 0,
     gpu: None,
+    vram_query: 0,
+    vram_counter: 0,
+    vram_gb: None,
 });
 
 fn filetime_u64(ft: &FILETIME) -> u64 {
@@ -940,10 +1023,63 @@ fn sample_gpu(m: &mut Metrics) {
     }
 }
 
-fn cpu_gpu_text(cfg: &Config, now: u64, freq: u64) -> String {
-    if !cfg.show_cpu && !cfg.show_gpu {
-        return String::new();
+fn sample_vram(m: &mut Metrics) {
+    unsafe {
+        if m.vram_query == 0 {
+            let mut query: isize = 0;
+            if PdhOpenQueryW(PCWSTR::null(), 0, &mut query) != 0 {
+                return;
+            }
+            let mut counter: isize = 0;
+            let path = wide(r"\GPU Adapter Memory(*)\Dedicated Usage");
+            if PdhAddEnglishCounterW(query, PCWSTR(path.as_ptr()), 0, &mut counter) != 0 {
+                return;
+            }
+            m.vram_query = query;
+            m.vram_counter = counter;
+        }
+        if PdhCollectQueryData(m.vram_query) != 0 {
+            return;
+        }
+        let mut buf_size: u32 = 0;
+        let mut item_count: u32 = 0;
+        let _ = PdhGetFormattedCounterArrayW(
+            m.vram_counter,
+            PDH_FMT_DOUBLE,
+            &mut buf_size,
+            &mut item_count,
+            None,
+        );
+        if buf_size == 0 || item_count == 0 {
+            return;
+        }
+        let mut buf = vec![0u8; buf_size as usize];
+        let items = buf.as_mut_ptr() as *mut PDH_FMT_COUNTERVALUE_ITEM_W;
+        if PdhGetFormattedCounterArrayW(
+            m.vram_counter,
+            PDH_FMT_DOUBLE,
+            &mut buf_size,
+            &mut item_count,
+            Some(items),
+        ) != 0
+        {
+            return;
+        }
+        // One instance per adapter; the busiest adapter is the game GPU.
+        let mut max_bytes = 0.0f64;
+        for i in 0..item_count as usize {
+            let item = &*items.add(i);
+            if item.FmtValue.CStatus == 0 {
+                max_bytes = max_bytes.max(item.FmtValue.Anonymous.doubleValue);
+            }
+        }
+        if max_bytes > 0.0 {
+            m.vram_gb = Some(max_bytes / 1_073_741_824.0);
+        }
     }
+}
+
+fn ensure_sampled(cfg: &Config, now: u64, freq: u64) {
     let mut m = METRICS.lock().unwrap();
     if m.last_sample_qpc == 0 || now.saturating_sub(m.last_sample_qpc) >= freq {
         m.last_sample_qpc = now;
@@ -953,16 +1089,39 @@ fn cpu_gpu_text(cfg: &Config, now: u64, freq: u64) -> String {
         if cfg.show_gpu {
             sample_gpu(&mut m);
         }
+        if cfg.show_vram {
+            sample_vram(&mut m);
+        }
     }
+}
+
+fn vram_text(cfg: &Config, now: u64, freq: u64) -> String {
+    if !cfg.show_vram {
+        return String::new();
+    }
+    ensure_sampled(cfg, now, freq);
+    let m = METRICS.lock().unwrap();
+    match m.vram_gb {
+        Some(v) => format!(" \u{E001} {:.1}G", v),
+        None => " \u{E001} --.-G".to_string(),
+    }
+}
+
+fn gpu_cpu_text(cfg: &Config, now: u64, freq: u64) -> String {
+    if !cfg.show_cpu && !cfg.show_gpu {
+        return String::new();
+    }
+    ensure_sampled(cfg, now, freq);
+    let m = METRICS.lock().unwrap();
     let mut out = String::new();
-    if cfg.show_cpu {
-        match m.cpu {
+    if cfg.show_gpu {
+        match m.gpu {
             Some(v) => out.push_str(&format!(" \u{E001} {:>2}%", v)),
             None => out.push_str(" \u{E001} --%"),
         }
     }
-    if cfg.show_gpu {
-        match m.gpu {
+    if cfg.show_cpu {
+        match m.cpu {
             Some(v) => out.push_str(&format!(" \u{E001} {:>2}%", v)),
             None => out.push_str(" \u{E001} --%"),
         }
@@ -993,7 +1152,16 @@ fn update_overlay(hwnd: HWND) {
             } else {
                 state.smooth_fps10 = state.smooth_fps10 * 0.65 + fps10 as f32 * 0.35;
             }
-            format!("{:>3}", (state.smooth_fps10 / 10.0).round() as u32)
+            let mut out = format!("\u{E002}{:>3}\u{E003}", (state.smooth_fps10 / 10.0).round() as u32);
+            if cfg.show_min {
+                let min10 = MIN_TENTHS.load(Ordering::Relaxed);
+                if min10 > 0 {
+                    out.push_str(&format!(" \u{E004}\u{2193}{}\u{E005}", (min10 as f32 / 10.0).round() as u32));
+                } else {
+                    out.push_str(" \u{E004}\u{2193}-\u{E005}");
+                }
+            }
+            out
         } else {
             state.smooth_fps10 = 0.0;
             if cfg.show_dash { "  -".to_string() } else { String::new() }
@@ -1001,7 +1169,7 @@ fn update_overlay(hwnd: HWND) {
         let candidate = if candidate.is_empty() {
             candidate
         } else {
-            format!("{}{}", candidate, cpu_gpu_text(&cfg, now, freq))
+            format!("{}{}{}", candidate, vram_text(&cfg, now, freq), gpu_cpu_text(&cfg, now, freq))
         };
         let interval_ticks = freq * cfg.update_interval_ms as u64 / 1000;
         let dash_transition = state.text.starts_with("  -") || candidate.starts_with("  -") || state.text.is_empty();
@@ -1567,7 +1735,9 @@ fn toggle_service() {
 }
 
 // Named-pipe IPC: the overlay sends a foreground PID (u32 LE) and the
-// service answers FPS tenths and last-frame age in ms (two u32 LE).
+// service answers FPS tenths, last-frame age in ms and min FPS
+// tenths (three u32 LE). Older services
+// answer only the first two; the overlay accepts either length.
 fn pipe_security_attributes() -> Option<(SECURITY_ATTRIBUTES, PSECURITY_DESCRIPTOR)> {
     // SYSTEM and Administrators full control; authenticated users may
     // read/write, which is all the overlay needs to ask for an FPS.
@@ -1606,6 +1776,7 @@ fn serve_pipe_client(handle: HANDLE) {
     let pid = u32::from_le_bytes(request);
     if pid != 0 && TARGET_PID.swap(pid, Ordering::Relaxed) != pid {
         FPS_TENTHS.store(0, Ordering::Relaxed);
+        MIN_TENTHS.store(0, Ordering::Relaxed);
         LAST_FRAME_QPC.store(0, Ordering::Relaxed);
         if let Ok(mut c) = counter().lock() {
             *c = Counter::default();
@@ -1619,9 +1790,10 @@ fn serve_pipe_client(handle: HANDLE) {
         ((qpc_now().saturating_sub(last)) as u128 * 1000 / freq as u128).min(u32::MAX as u128)
             as u32
     };
-    let mut response = [0u8; 8];
+    let mut response = [0u8; 12];
     response[..4].copy_from_slice(&FPS_TENTHS.load(Ordering::Relaxed).to_le_bytes());
-    response[4..].copy_from_slice(&age_ms.to_le_bytes());
+    response[4..8].copy_from_slice(&age_ms.to_le_bytes());
+    response[8..].copy_from_slice(&MIN_TENTHS.load(Ordering::Relaxed).to_le_bytes());
     let mut written = 0u32;
     unsafe {
         let _ = WriteFile(handle, Some(&response), Some(&mut written), None);
@@ -1671,7 +1843,7 @@ fn pipe_server_loop() {
     }
 }
 
-fn query_service_fps(pid: u32) -> Option<(u32, u32)> {
+fn query_service_fps(pid: u32) -> Option<(u32, u32, u32)> {
     let name_w = wide(PIPE_NAME);
     let handle = unsafe {
         match CreateFileW(
@@ -1708,18 +1880,22 @@ fn query_service_fps(pid: u32) -> Option<(u32, u32)> {
     if written != 4 {
         return None;
     }
-    let mut response = [0u8; 8];
+    let mut response = [0u8; 12];
     let mut read = 0u32;
     unsafe {
         ReadFile(handle, Some(&mut response), Some(&mut read), None).ok()?;
     }
-    if read != 8 {
+    if read != 8 && read != 12 {
         return None;
     }
-    Some((
-        u32::from_le_bytes(response[..4].try_into().ok()?),
-        u32::from_le_bytes(response[4..].try_into().ok()?),
-    ))
+    let word = |i: usize| -> u32 {
+        if (read as usize) >= i + 4 {
+            u32::from_le_bytes(response[i..i + 4].try_into().unwrap())
+        } else {
+            0
+        }
+    };
+    Some((word(0), word(4), word(8)))
 }
 
 // Overlay side: poll the service for the foreground PID's FPS and publish
@@ -1730,8 +1906,9 @@ fn fps_client_loop() {
         let mut delay_ms = 200;
         if pid != 0 {
             match query_service_fps(pid) {
-                Some((fps10, age_ms)) => {
+                Some((fps10, age_ms, min10)) => {
                     FPS_TENTHS.store(fps10, Ordering::Relaxed);
+                    MIN_TENTHS.store(min10, Ordering::Relaxed);
                     if age_ms == u32::MAX {
                         LAST_FRAME_QPC.store(0, Ordering::Relaxed);
                     } else {
