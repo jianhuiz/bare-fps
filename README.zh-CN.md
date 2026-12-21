@@ -7,7 +7,8 @@
 ![bare-fps 悬浮窗](assets/screenshot.png)
 
 - 只显示裸 FPS 数字：没有 `FPS:` label、没有 `[min max]`
-- 黑色圆角面板 + Cascadia Mono 白字，同一行显示 FPS 和 CPU/GPU 利用率（如 `60 / 9% / 55%`，利用率可关）
+- 黑色圆角面板 + Cascadia Mono 白字，同一行显示 FPS、最低 FPS 和 GPU/CPU 利用率（如 `60 ↓45 / 55% / 9%`，均可关）
+- 最低 FPS 是最近一秒最慢单帧（默认显示）；同一行还可显示显存占用，FPS 数字低于可配置阈值时变黄/变红
 - 使用 Windows ETW present 事件计数，不注入游戏
 - 不需要 PawnIO 或任何内核驱动
 - 不需要 .NET，不联网；一个 exe 同时是悬浮窗和它的 ETW 服务
@@ -41,8 +42,14 @@ ETW 实时 present 事件在默认 Windows 配置下需要管理员权限，所�
 
 ```ini
 [悬浮窗]
-show_cpu=true                  ; 在 FPS 后显示 CPU 利用率
-show_gpu=true                  ; 在 CPU 后显示 GPU 利用率
+show_gpu=true                  ; 在 FPS 后显示 GPU 利用率
+show_cpu=true                  ; 在 GPU 后显示 CPU 利用率
+show_min=true                  ; 在 FPS 后显示最低 FPS（最近一秒最慢单帧），如 60 ↓45
+show_vram=false                ; 在 FPS 后显示专用显存占用（GB）
+fps_warn=50                    ; FPS 低于此值变 warn_color（0 = 关闭）
+fps_bad=30                     ; FPS 低于此值变 bad_color（0 = 关闭）
+warn_color=#FFD60A             ; 低于 fps_warn 时的 FPS 颜色
+bad_color=#FF453A              ; 低于 fps_bad 时的 FPS 颜色
 separator=/                    ; 数值之间的分隔符，如 /、|、·（留空 = 只有一个空格）
 show_dash=true                 ; 没有新帧时显示 "-"（false = 隐藏）
 only_borderless_fullscreen=false ; 只在无边框全屏窗口上显示

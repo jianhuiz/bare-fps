@@ -7,7 +7,8 @@ A minimal Windows FPS overlay in pure Rust + Win32 API.
 ![bare-fps overlay](assets/screenshot.png)
 
 - Bare FPS number only: no `FPS:` label, no `[min max]`
-- Black rounded panel with white Cascadia Mono text; FPS and CPU/GPU utilization on one line (e.g. `60 / 9% / 55%`, utilization can be turned off)
+- Black rounded panel with white Cascadia Mono text; FPS, min FPS and GPU/CPU utilization on one line (e.g. `60 ↓45 / 55% / 9%`, each can be turned off)
+- Min FPS is the slowest frame of the last second (on by default); VRAM usage can also be shown on the same line, and the FPS number turns yellow/red below configurable thresholds
 - Counts Windows ETW present events; no game injection
 - No PawnIO or any kernel driver
 - No .NET, no network; one exe that is both the overlay and its ETW service
@@ -41,8 +42,14 @@ On first run it creates `bare-fps.ini` next to the exe. After editing, pick **Re
 
 ```ini
 [overlay]
-show_cpu=true                  ; show CPU utilization after the FPS
-show_gpu=true                  ; show GPU utilization after the CPU
+show_gpu=true                  ; show GPU utilization after the FPS
+show_cpu=true                  ; show CPU utilization after the GPU
+show_min=true                  ; show min FPS (slowest frame of the last second) after the FPS, e.g. 60 ↓45
+show_vram=false                ; show dedicated VRAM usage in GB after the FPS
+fps_warn=50                    ; FPS below this turns warn_color (0 = off)
+fps_bad=30                     ; FPS below this turns bad_color (0 = off)
+warn_color=#FFD60A             ; FPS color below fps_warn
+bad_color=#FF453A              ; FPS color below fps_bad
 separator=/                    ; between values, e.g. / or | or · (empty = just a space)
 show_dash=true                 ; show "-" when no frames presented (false = hide)
 only_borderless_fullscreen=false ; only show over borderless-fullscreen windows
