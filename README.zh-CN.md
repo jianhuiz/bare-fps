@@ -2,7 +2,7 @@
 
 [English](README.md) | **简体中文**
 
-一个极简的 Windows FPS overlay，纯 Rust + Win32 API。
+一个极简的 Windows FPS 悬浮窗，纯 Rust + Win32 API。
 
 - 只显示裸 FPS 数字：没有 `FPS:` label、没有 `[min max]`
 - Kestrel 风格：黑色圆角面板 + Cascadia Mono 白字，同一行显示 FPS 和 CPU/GPU 利用率（如 `60 / 23% / 67%`，利用率可关）
@@ -30,35 +30,35 @@ ETW 实时 present 事件在默认 Windows 配置下需要管理员权限，所�
 首次运行会在 exe 旁生成 `bare-fps.ini`。修改后从托盘菜单选 **Reload config**，不用重启。
 
 ```ini
-[overlay]
-show_cpu=true                  ; show CPU utilization after the FPS
-show_gpu=true                  ; show GPU utilization after the CPU
-separator=/                    ; between values, e.g. / or | or · (empty = just a space)
-show_dash=true                 ; show "-" when no frames presented (false = hide)
-only_borderless_fullscreen=false ; only show over borderless-fullscreen windows
-update_interval_ms=250         ; how often the displayed value may change, ms
+[悬浮窗]
+show_cpu=true                  ; 在 FPS 后显示 CPU 利用率
+show_gpu=true                  ; 在 CPU 后显示 GPU 利用率
+separator=/                    ; 数值之间的分隔符，如 /、|、·（留空 = 只有一个空格）
+show_dash=true                 ; 没有新帧时显示 "-"（false = 隐藏）
+only_borderless_fullscreen=false ; 只在无边框全屏窗口上显示
+update_interval_ms=250         ; 显示数值最快多久变一次，毫秒
 
-font_family=Cascadia Mono      ; any installed font, monospace recommended
-font_size=20                   ; font size, px
-font_weight=700                ; 100-900 (400 regular, 600 semibold, 700 bold)
-color=#FFFFFF                  ; text color, #RRGGBB
-text_alpha=190                 ; text opacity 0-255 (lower = dimmer)
+font_family=Cascadia Mono      ; 任意已安装字体，推荐等宽字体
+font_size=20                   ; 字号，像素
+font_weight=700                ; 100-900（400 常规，600 半粗，700 粗体）
+color=#FFFFFF                  ; 文字颜色，#RRGGBB
+text_alpha=190                 ; 文字不透明度 0-255（越小越暗）
 
-panel_color=#000000            ; panel background color, #RRGGBB
-panel_alpha=140                ; panel opacity 0-255 (lower = more see-through)
-panel_radius=10                ; panel corner radius, px
-panel_padding_x=12             ; panel padding left/right of text, px
-panel_padding_y=8              ; panel padding above/below text, px
-opacity=255                    ; whole-overlay opacity 0-255 (text and panel)
+panel_color=#000000            ; 面板背景颜色，#RRGGBB
+panel_alpha=140                ; 面板不透明度 0-255（越小越透明）
+panel_radius=10                ; 面板圆角半径，像素
+panel_padding_x=12             ; 文字左右的面板内边距，像素
+panel_padding_y=8              ; 文字上下的面板内边距，像素
+opacity=255                    ; 整个 悬浮窗 不透明度 0-255（文字和面板）
 
-corner=top-right               ; top-left / top-right / bottom-left / bottom-right
-offset_x=10                    ; distance from corner, px
-offset_y=8                     ; distance from corner, px
+corner=top-right               ; 左上 / 右上 / 左下 / 右下
+offset_x=10                    ; 距屏幕角的距离，像素
+offset_y=8                     ; 距屏幕角的距离，像素
 ```
 
 - `corner`: `top-left` / `top-right` / `bottom-left` / `bottom-right`
 - `update_interval_ms`: 显示数字最快多久变一次，默认 250，避免临界值闪烁
-- overlay 放在前台窗口所在显示器上，适合 Sunshine/Moonlight 虚拟屏
+- 悬浮窗 放在前台窗口所在显示器上，适合 Sunshine/Moonlight 虚拟屏
 - `only_borderless_fullscreen=true` 时，只在前台窗口铺满显示器时显示
 
 ## 构建
@@ -80,7 +80,7 @@ cargo build --release --target x86_64-pc-windows-gnu
 
 ## 已知限制
 
-- 独占全屏下 topmost 窗口 overlay 看不见；请用无边框窗口。
+- 独占全屏下 topmost 窗口 悬浮窗 看不见；请用无边框窗口。
 - 前台窗口 PID 与实际渲染子进程 PID 不一致的游戏可能显示 `-`。
 - Vulkan/OpenGL 走 DxgKrnl fallback，个别游戏可能与 PresentMon 口径不同，需要实测。
 - 多 swapchain 游戏会合并计数，可能偏高。
