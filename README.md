@@ -4,7 +4,7 @@
 
 A minimal Windows FPS overlay in pure Rust + Win32 API.
 
-<img src="assets/screenshot.png" alt="bare-fps overlay, default" width="160"> <img src="assets/screenshot-graph.png" alt="bare-fps overlay with graph and GPU/CPU/VRAM" width="383">
+<img src="assets/screenshot.png" alt="bare-fps overlay, default" width="160" height="99"> <img src="assets/screenshot-graph.png" alt="bare-fps overlay with graph and GPU/CPU/VRAM" width="383" height="99">
 
 - Black rounded panel with white Cascadia Mono text; FPS, min FPS and GPU/CPU utilization on one line (e.g. `60 ↓45 / 55% / 9%`, each can be turned off)
 - Min FPS is the slowest frame of the last second (on by default); VRAM usage can also be shown on the same line, and the FPS number turns yellow/red below configurable thresholds
