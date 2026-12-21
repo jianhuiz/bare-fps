@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "bare-fps"
-version = "0.2.3-rc.1"
+version = "0.2.3"
 dependencies = [
  "embed-resource",
  "windows",
