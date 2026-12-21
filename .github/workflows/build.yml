@@ -9,6 +9,8 @@ on:
 
 permissions:
   contents: write
+  id-token: write
+  attestations: write
 
 concurrency:
   group: build-${{ github.ref }}
@@ -45,6 +47,12 @@ jobs:
           "$hash  bare-fps.exe" | Set-Content "$dir/SHA256SUMS.txt"
           Compress-Archive -Path $dir -DestinationPath "$dir.zip"
           "PACKAGE=$dir.zip" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      - name: Attest build provenance
+        if: github.event_name != 'pull_request'
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: ${{ env.PACKAGE }}
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
