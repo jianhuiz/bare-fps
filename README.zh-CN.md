@@ -4,11 +4,11 @@
 
 一个极简的 Windows FPS 悬浮窗，纯 Rust + Win32 API。
 
-![bare-fps 悬浮窗](assets/screenshot.png)
+![bare-fps 悬浮窗，默认显示](assets/screenshot.png) ![bare-fps 悬浮窗，折线图与 GPU/CPU/显存](assets/screenshot-graph.png)
 
-- 只显示裸 FPS 数字：没有 `FPS:` label、没有 `[min max]`
 - 黑色圆角面板 + Cascadia Mono 白字，同一行显示 FPS、最低 FPS 和 GPU/CPU 利用率（如 `60 ↓45 / 55% / 9%`，均可关）
 - 最低 FPS 是最近一秒最慢单帧（默认显示）；同一行还可显示显存占用，FPS 数字低于可配置阈值时变黄/变红
+- FPS 折线图与文字等高，可在文字下方（两行）或右侧（一行，`graph_layout`）：最近 90 秒、每秒一个点，最低值低于 FPS 一半时标红（`show_graph`）
 - 使用 Windows ETW present 事件计数，不注入游戏
 - 不需要 PawnIO 或任何内核驱动
 - 不需要 .NET，不联网；一个 exe 同时是悬浮窗和它的 ETW 服务
@@ -42,10 +42,13 @@ ETW 实时 present 事件在默认 Windows 配置下需要管理员权限，所�
 
 ```ini
 [悬浮窗]
-show_gpu=true                  ; 在 FPS 后显示 GPU 利用率
-show_cpu=true                  ; 在 GPU 后显示 CPU 利用率
+show_gpu=false                  ; 在 FPS 后显示 GPU 利用率
+show_cpu=false                  ; 在 GPU 后显示 CPU 利用率
 show_min=true                  ; 在 FPS 后显示最低 FPS（最近一秒最慢单帧），如 60 ↓45
 show_vram=false                ; 在 FPS 后显示专用显存占用（GB）
+show_graph=false                ; 显示 FPS 折线图（最近 90 秒，每秒一个点），与文字等高
+graph_layout=below             ; below = 文字下方第二行，right = 文字右侧同一行
+graph_width=180                ; graph_layout=right 时折线图宽度，像素
 fps_warn=50                    ; FPS 低于此值变 warn_color（0 = 关闭）
 fps_bad=30                     ; FPS 低于此值变 bad_color（0 = 关闭）
 warn_color=#FFD60A             ; 低于 fps_warn 时的 FPS 颜色

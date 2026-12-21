@@ -1,6 +1,6 @@
 [package]
 name = "bare-fps"
-version = "0.2.4"
+version = "0.3.0"
 edition = "2021"
 license = "MIT"
 description = "Tiny Rust FPS overlay for Windows using ETW present events"
