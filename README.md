@@ -4,8 +4,10 @@
 
 A minimal Windows FPS overlay in pure Rust + Win32 API.
 
+![bare-fps overlay](assets/screenshot.png)
+
 - Bare FPS number only: no `FPS:` label, no `[min max]`
-- Kestrel-style black rounded panel with white Cascadia Mono text; FPS and CPU/GPU utilization on one line (e.g. `60 / 23% / 67%`, utilization can be turned off)
+- Black rounded panel with white Cascadia Mono text; FPS and CPU/GPU utilization on one line (e.g. `60 / 9% / 55%`, utilization can be turned off)
 - Counts Windows ETW present events; no game injection
 - No PawnIO or any kernel driver
 - No .NET, no network; one exe that is both the overlay and its ETW service

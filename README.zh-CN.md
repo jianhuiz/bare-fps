@@ -4,8 +4,10 @@
 
 一个极简的 Windows FPS 悬浮窗，纯 Rust + Win32 API。
 
+![bare-fps 悬浮窗](assets/screenshot.png)
+
 - 只显示裸 FPS 数字：没有 `FPS:` label、没有 `[min max]`
-- Kestrel 风格：黑色圆角面板 + Cascadia Mono 白字，同一行显示 FPS 和 CPU/GPU 利用率（如 `60 / 23% / 67%`，利用率可关）
+- 黑色圆角面板 + Cascadia Mono 白字，同一行显示 FPS 和 CPU/GPU 利用率（如 `60 / 9% / 55%`，利用率可关）
 - 使用 Windows ETW present 事件计数，不注入游戏
 - 不需要 PawnIO 或任何内核驱动
 - 不需要 .NET，不联网；一个 exe 同时是悬浮窗和它的 ETW 服务
