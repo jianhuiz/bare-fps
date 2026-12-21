@@ -1947,6 +1947,11 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             let _ = UnregisterHotKey(hwnd, HOTKEY_EXIT);
             let data = tray_data(hwnd);
             let _ = Shell_NotifyIconW(NIM_DELETE, &data);
+            if let Ok(mut s) = etw_session().lock() {
+                if let Some(mut session) = s.take() {
+                    session.stop();
+                }
+            }
             PostQuitMessage(0);
             LRESULT(0)
         }
@@ -1973,8 +1978,9 @@ fn main() {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
-    // The overlay runs unelevated; the service reads ETW for it. Without
-    // the service installed the FPS shows "-" (tray menu: Install service).
+    // The overlay normally runs unelevated and the service reads ETW for
+    // it. Run as administrator instead and it reads ETW itself, no
+    // service needed. Unelevated without the service, FPS shows "-".
     let mutex = unsafe { CreateMutexW(None, BOOL(0), w!("Local\\BareFps")) };
     if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS { return; }
     let mutex = mutex.ok();
@@ -1983,7 +1989,19 @@ fn main() {
     unsafe { let _ = QueryPerformanceFrequency(&mut freq); }
     QPC_FREQ.store(freq.max(1) as u64, Ordering::Relaxed);
     let _ = config();
-    std::thread::spawn(fps_client_loop);
+    let local_etw = unsafe { IsUserAnAdmin().as_bool() }
+        && match EtwSession::start() {
+            Ok(session) => {
+                if let Ok(mut s) = etw_session().lock() {
+                    *s = Some(session);
+                }
+                true
+            }
+            Err(_) => false,
+        };
+    if !local_etw {
+        std::thread::spawn(fps_client_loop);
+    }
 
     unsafe {
         TASKBAR_CREATED.store(RegisterWindowMessageW(w!("TaskbarCreated")), Ordering::Relaxed);
