@@ -4,7 +4,7 @@
 
 一个极简的 Windows FPS 悬浮窗，纯 Rust + Win32 API。
 
-![bare-fps 悬浮窗，默认显示](assets/screenshot.png) ![bare-fps 悬浮窗，折线图与 GPU/CPU/显存](assets/screenshot-graph.png)
+<img src="assets/screenshot.png" alt="bare-fps 悬浮窗，默认显示" width="160"> <img src="assets/screenshot-graph.png" alt="bare-fps 悬浮窗，折线图与 GPU/CPU/显存" width="383">
 
 - 黑色圆角面板 + Cascadia Mono 白字，同一行显示 FPS、最低 FPS 和 GPU/CPU 利用率（如 `60 ↓45 / 55% / 9%`，均可关）
 - 最低 FPS 是最近一秒最慢单帧（默认显示）；同一行还可显示显存占用，FPS 数字低于可配置阈值时变黄/变红
