@@ -15,6 +15,14 @@ A minimal Windows FPS overlay in pure Rust + Win32 API.
 - Made for borderless-window games; with Moonlight desktop capture the overlay streams along with the picture
 - Tray menu (Start at logon and Install service), Ctrl+Alt+F show/hide, Ctrl+Alt+Q quit
 
+## Verifying a release
+
+Release zips are built by GitHub Actions from the tagged source and carry a signed build-provenance attestation. To check a downloaded zip really came from this repository's workflow:
+
+```
+gh attestation verify bare-fps-vX.Y.Z.zip --repo jianhuiz/bare-fps
+```
+
 ## How it counts
 
 It listens to three kinds of ETW present events:

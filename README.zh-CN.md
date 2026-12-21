@@ -15,6 +15,14 @@
 - 适合无边框窗口游戏；Moonlight 桌面捕获时可随画面一起串流
 - 托盘菜单（Start at logon 和 Install service）、Ctrl+Alt+F 显示/隐藏、Ctrl+Alt+Q 退出
 
+## 验证发布包
+
+发布 zip 由 GitHub Actions 从打了 tag 的源码构建，并带有签名的构建来源证明（build provenance attestation）。验证下载的 zip 确实来自本仓库的工作流：
+
+```
+gh attestation verify bare-fps-vX.Y.Z.zip --repo jianhuiz/bare-fps
+```
+
 ## 计数方式
 
 监听三类 ETW present 事件：
