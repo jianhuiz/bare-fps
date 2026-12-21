@@ -1,0 +1,70 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build
+        run: cargo build --release --locked
+
+      - name: Package
+        shell: pwsh
+        run: |
+          if ($env:GITHUB_REF -like 'refs/tags/*') {
+            $version = $env:GITHUB_REF_NAME
+          } else {
+            $version = "dev-$($env:GITHUB_SHA.Substring(0, 7))"
+          }
+          $dir = "bare-fps-$version"
+          New-Item -ItemType Directory -Path $dir | Out-Null
+          Copy-Item target/release/bare-fps.exe $dir/
+          Copy-Item bare-fps.ini, README.md, README.zh-CN.md, LICENSE $dir/
+          $hash = (Get-FileHash "$dir/bare-fps.exe" -Algorithm SHA256).Hash.ToLower()
+          "$hash  bare-fps.exe" | Set-Content "$dir/SHA256SUMS.txt"
+          Compress-Archive -Path $dir -DestinationPath "$dir.zip"
+          "PACKAGE=$dir.zip" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: bare-fps-windows
+          path: ${{ env.PACKAGE }}
+
+      - name: Publish release
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view $env:GITHUB_REF_NAME 2>$null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $env:GITHUB_REF_NAME $env:PACKAGE --clobber
+          } else {
+            $args = @('release', 'create', $env:GITHUB_REF_NAME, $env:PACKAGE,
+                      '--title', "bare-fps $env:GITHUB_REF_NAME",
+                      '--generate-notes')
+            if ($env:GITHUB_REF_NAME -like '*-*') { $args += '--prerelease' }
+            gh @args
+          }
