@@ -1,33 +1,33 @@
 # bare-fps
 
-Minimal Windows FPS overlay in pure Rust: a bare FPS number plus CPU/GPU utilization on one line (`60 / 23% / 67%`), counted from ETW present events. No injection, no kernel driver, no .NET.
+**English** | [简体中文](README.zh-CN.md)
 
-一个极简的 Windows FPS overlay，纯 Rust + Win32 API。
+A minimal Windows FPS overlay in pure Rust + Win32 API.
 
-- 只显示裸 FPS 数字：没有 `FPS:` label、没有 `[min max]`
-- Kestrel 风格：黑色圆角面板 + Cascadia Mono 白字，同一行显示 FPS 和 CPU/GPU 利用率（如 `60 / 23% / 67%`，利用率可关）
-- 使用 Windows ETW present 事件计数，不注入游戏
-- 不需要 PawnIO 或任何内核驱动
-- 不需要 .NET，不联网，无服务、无自启动
-- 正常系统字体，字体/字号/字重/颜色/分隔符/面板/位置/透明度可配置
-- 适合无边框窗口游戏；Moonlight 桌面捕获时可随画面一起串流
-- 托盘菜单、Ctrl+Alt+F 显示/隐藏、Ctrl+Alt+Q 退出
+- Bare FPS number only: no `FPS:` label, no `[min max]`
+- Kestrel-style black rounded panel with white Cascadia Mono text; FPS and CPU/GPU utilization on one line (e.g. `60 / 23% / 67%`, utilization can be turned off)
+- Counts Windows ETW present events; no game injection
+- No PawnIO or any kernel driver
+- No .NET, no network, no service, no autostart
+- Regular system fonts; font/size/weight/color/separator/panel/position/opacity are configurable
+- Made for borderless-window games; with Moonlight desktop capture the overlay streams along with the picture
+- Tray menu, Ctrl+Alt+F show/hide, Ctrl+Alt+Q quit
 
-## 计数方式
+## How it counts
 
-监听三类 ETW present 事件：
+It listens to three kinds of ETW present events:
 
-- Microsoft-Windows-DXGI `Present_Start`（DX10/11/12）
-- Microsoft-Windows-D3D9 `Present`（DX9）
-- Microsoft-Windows-DxgKrnl present history/info（Vulkan/OpenGL fallback）
+- Microsoft-Windows-DXGI `Present_Start` (DX10/11/12)
+- Microsoft-Windows-D3D9 `Present` (DX9)
+- Microsoft-Windows-DxgKrnl present history/info (Vulkan/OpenGL fallback)
 
-每个前台进程只选一个计数来源，避免 DXGI 与 DxgKrnl 重复计数。FPS 按最近约 1 秒的 present 时间戳计算。没有新帧超过约 1.5 秒时显示 `-`。
+Each foreground process uses a single counting source to avoid double-counting DXGI and DxgKrnl. FPS is computed from present timestamps over roughly the last second. If no new frame arrives for about 1.5 seconds it shows `-`.
 
-ETW 实时 present 事件在默认 Windows 配置下需要管理员权限，所以程序启动时会请求 UAC 提权。
+Real-time ETW present events require administrator rights under the default Windows configuration, so the program requests UAC elevation at startup.
 
-## 配置
+## Configuration
 
-首次运行会在 exe 旁生成 `bare-fps.ini`。修改后从托盘菜单选 **Reload config**，不用重启。
+On first run it creates `bare-fps.ini` next to the exe. After editing, pick **Reload config** from the tray menu; no restart needed.
 
 ```ini
 [overlay]
@@ -57,35 +57,35 @@ offset_y=8                     ; distance from corner, px
 ```
 
 - `corner`: `top-left` / `top-right` / `bottom-left` / `bottom-right`
-- `update_interval_ms`: 显示数字最快多久变一次，默认 250，避免临界值闪烁
-- overlay 放在前台窗口所在显示器上，适合 Sunshine/Moonlight 虚拟屏
-- `only_borderless_fullscreen=true` 时，只在前台窗口铺满显示器时显示
+- `update_interval_ms`: how often the displayed number may change, default 250, to avoid flicker at threshold values
+- The overlay sits on the monitor of the foreground window, which suits Sunshine/Moonlight virtual displays
+- With `only_borderless_fullscreen=true`, it only shows while the foreground window fills the monitor
 
-## 构建
+## Building
 
-在 Windows 上安装 Rust stable 后：
+With Rust stable installed on Windows:
 
 ```powershell
 cargo build --release
 ```
 
-产物：`target\release\bare-fps.exe`
+Output: `target\release\bare-fps.exe`
 
-也可以交叉编译：
+Cross-compiling also works:
 
 ```powershell
 rustup target add x86_64-pc-windows-gnu
 cargo build --release --target x86_64-pc-windows-gnu
 ```
 
-## 已知限制
+## Known limitations
 
-- 独占全屏下 topmost 窗口 overlay 看不见；请用无边框窗口。
-- 前台窗口 PID 与实际渲染子进程 PID 不一致的游戏可能显示 `-`。
-- Vulkan/OpenGL 走 DxgKrnl fallback，个别游戏可能与 PresentMon 口径不同，需要实测。
-- 多 swapchain 游戏会合并计数，可能偏高。
-- exe 未签名，SmartScreen 可能提示未知发布者。
+- A topmost-window overlay is invisible in exclusive fullscreen; use borderless windowed mode.
+- Games whose foreground window PID differs from the actual rendering child-process PID may show `-`.
+- Vulkan/OpenGL go through the DxgKrnl fallback; individual games may differ from PresentMon's numbers and need real-world testing.
+- Multi-swapchain games are counted merged and may read high.
+- The exe is unsigned; SmartScreen may warn about an unknown publisher.
 
-## 卸载
+## Uninstall
 
-托盘菜单退出后删除 exe 和 `bare-fps.ini` 即可。没有驱动、服务或注册表残留。
+Quit from the tray menu and delete the exe and `bare-fps.ini`. No driver, service, or registry leftovers.
