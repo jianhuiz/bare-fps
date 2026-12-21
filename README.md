@@ -21,7 +21,7 @@ It listens to three kinds of ETW present events:
 - Microsoft-Windows-D3D9 `Present` (DX9)
 - Microsoft-Windows-DxgKrnl present history/info (Vulkan/OpenGL fallback)
 
-Each foreground process uses a single counting source to avoid double-counting DXGI and DxgKrnl. FPS is computed from present timestamps over roughly the last second. If no new frame arrives for about 1.5 seconds it shows `-`.
+Each foreground process uses a single counting source to avoid double-counting DXGI and DxgKrnl. Presents are grouped by swapchain and only the busiest chain counts, so games with a separate UI/video swapchain do not read high. FPS is computed from present timestamps over roughly the last second. If no new frame arrives for about 1.5 seconds it shows `-`.
 
 Real-time ETW present events require administrator rights under the default Windows configuration, so the program requests UAC elevation at startup.
 
@@ -83,7 +83,6 @@ cargo build --release --target x86_64-pc-windows-gnu
 - A topmost-window overlay is invisible in exclusive fullscreen; use borderless windowed mode.
 - Games whose foreground window PID differs from the actual rendering child-process PID may show `-`.
 - Vulkan/OpenGL go through the DxgKrnl fallback; individual games may differ from PresentMon's numbers and need real-world testing.
-- Multi-swapchain games are counted merged and may read high.
 - The exe is unsigned; SmartScreen may warn about an unknown publisher.
 
 ## Uninstall

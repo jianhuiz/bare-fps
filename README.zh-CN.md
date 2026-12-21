@@ -21,7 +21,7 @@
 - Microsoft-Windows-D3D9 `Present`（DX9）
 - Microsoft-Windows-DxgKrnl present history/info（Vulkan/OpenGL fallback）
 
-每个前台进程只选一个计数来源，避免 DXGI 与 DxgKrnl 重复计数。FPS 按最近约 1 秒的 present 时间戳计算。没有新帧超过约 1.5 秒时显示 `-`。
+每个前台进程只选一个计数来源，避免 DXGI 与 DxgKrnl 重复计数。present 事件按 swapchain 分组，只数最活跃的那条，所以带独立界面/视频 swapchain 的游戏不会读数偏高。FPS 按最近约 1 秒的 present 时间戳计算。没有新帧超过约 1.5 秒时显示 `-`。
 
 ETW 实时 present 事件在默认 Windows 配置下需要管理员权限，所以程序启动时会请求 UAC 提权。
 
@@ -83,7 +83,6 @@ cargo build --release --target x86_64-pc-windows-gnu
 - 独占全屏下 topmost 窗口 悬浮窗 看不见；请用无边框窗口。
 - 前台窗口 PID 与实际渲染子进程 PID 不一致的游戏可能显示 `-`。
 - Vulkan/OpenGL 走 DxgKrnl fallback，个别游戏可能与 PresentMon 口径不同，需要实测。
-- 多 swapchain 游戏会合并计数，可能偏高。
 - exe 未签名，SmartScreen 可能提示未知发布者。
 
 ## 卸载
