@@ -28,6 +28,7 @@ use windows::Win32::System::Diagnostics::Etw::{
     EVENT_FILTER_DESCRIPTOR, EVENT_FILTER_EVENT_ID, EVENT_FILTER_TYPE_EVENT_ID, EVENT_RECORD,
     EVENT_TRACE_CONTROL_STOP, EVENT_TRACE_LOGFILEW, EVENT_TRACE_NO_PER_PROCESSOR_BUFFERING,
     EVENT_TRACE_PROPERTIES, EVENT_TRACE_REAL_TIME_MODE, PROCESS_TRACE_MODE_EVENT_RECORD,
+    PROPERTY_DATA_DESCRIPTOR, TdhGetProperty,
     PROCESS_TRACE_MODE_RAW_TIMESTAMP, PROCESS_TRACE_MODE_REAL_TIME, PROCESSTRACE_HANDLE,
     TRACE_LEVEL_INFORMATION, TRACE_LEVEL_VERBOSE, WNODE_FLAG_TRACED_GUID,
 };
@@ -248,7 +249,25 @@ struct Counter {
     pid: u32,
     mode: u8,
     krnl_id: u16,
-    stamps: VecDeque<u64>,
+    // Present timestamps grouped by swapchain address (0 = unknown /
+    // DxgKrnl fallback). Games presenting through several swapchains
+    // (main view plus a UI/video layer) would otherwise sum every
+    // chain's presents and overstate FPS; only the busiest chain counts.
+    chains: HashMap<u64, VecDeque<u64>>,
+}
+
+fn swapchain_key(record: *mut EVENT_RECORD, provider_is_dxgi: bool) -> u64 {
+    // Read the swapchain pointer by property name via TDH, the same way
+    // PresentMon does, instead of assuming a payload layout.
+    let name = if provider_is_dxgi { w!("pIDXGISwapChain") } else { w!("pSwapchain") };
+    let desc = PROPERTY_DATA_DESCRIPTOR {
+        PropertyName: name.as_ptr() as u64,
+        ArrayIndex: u32::MAX,
+        Reserved: 0,
+    };
+    let mut buf = [0u8; 8];
+    let status = unsafe { TdhGetProperty(record, None, &[desc], &mut buf) };
+    if status == ERROR_SUCCESS.0 { u64::from_le_bytes(buf) } else { 0 }
 }
 
 fn counter() -> &'static Mutex<Counter> {
@@ -277,48 +296,67 @@ unsafe extern "system" fn on_event(record: *mut EVENT_RECORD) {
     let freq = QPC_FREQ.load(Ordering::Relaxed);
     if ts == 0 || freq == 0 { return; }
 
+    let key = if source == 1 {
+        swapchain_key(record, header.ProviderId == DXGI_PROVIDER)
+    } else {
+        0
+    };
+
     if let Ok(mut c) = counter().lock() {
         if c.pid != target {
             c.pid = target;
             c.mode = 0;
             c.krnl_id = 0;
-            c.stamps.clear();
+            c.chains.clear();
         }
         if source == 1 {
             if c.mode != 1 {
                 c.mode = 1;
-                c.stamps.clear();
+                c.chains.clear();
             }
         } else {
             if c.mode == 1 { return; }
             if c.mode == 0 {
                 c.mode = 2;
                 c.krnl_id = id;
-                c.stamps.clear();
+                c.chains.clear();
             } else if id != c.krnl_id {
                 return;
             }
         }
-        if let Some(&last) = c.stamps.back() {
-            if ts <= last { return; }
-            if ts - last > freq * 2 { c.stamps.clear(); }
-        }
-        c.stamps.push_back(ts);
-        while let Some(&front) = c.stamps.front() {
-            if ts.saturating_sub(front) > freq {
-                c.stamps.pop_front();
-            } else {
-                break;
+        {
+            let stamps = c.chains.entry(key).or_default();
+            if let Some(&last) = stamps.back() {
+                if ts <= last { return; }
+                if ts - last > freq * 2 { stamps.clear(); }
             }
+            stamps.push_back(ts);
         }
-        if c.stamps.len() >= 2 {
-            let first = *c.stamps.front().unwrap();
-            let span = ts - first;
-            if span >= freq / 4 {
-                let fps10 = ((c.stamps.len() as u128 - 1) * freq as u128 * 10 / span as u128) as u32;
-                FPS_TENTHS.store(fps10.min(100_000), Ordering::Relaxed);
-                LAST_FRAME_QPC.store(qpc_now(), Ordering::Relaxed);
+        // Prune every chain to the last second and publish the busiest
+        // chain's FPS (the main view; extra UI/video chains run slower
+        // or at the same rate, never faster than the main view for long).
+        let mut best_fps10: u32 = 0;
+        c.chains.retain(|_, stamps| {
+            while let Some(&front) = stamps.front() {
+                if ts.saturating_sub(front) > freq {
+                    stamps.pop_front();
+                } else {
+                    break;
+                }
             }
+            if stamps.len() >= 2 {
+                let first = *stamps.front().unwrap();
+                let span = ts - first;
+                if span >= freq / 4 {
+                    let fps10 = ((stamps.len() as u128 - 1) * freq as u128 * 10 / span as u128) as u32;
+                    if fps10 > best_fps10 { best_fps10 = fps10; }
+                }
+            }
+            !stamps.is_empty()
+        });
+        if best_fps10 > 0 {
+            FPS_TENTHS.store(best_fps10.min(100_000), Ordering::Relaxed);
+            LAST_FRAME_QPC.store(qpc_now(), Ordering::Relaxed);
         }
     }
 }
