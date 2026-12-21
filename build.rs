@@ -8,7 +8,9 @@ fn main() {
         return;
     }
     let version = std::env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.0.0".into());
-    let mut parts: Vec<&str> = version.split('.').collect();
+    // FILEVERSION needs plain numbers; strip any "-rc.1" style suffix.
+    let numeric = version.split('-').next().unwrap_or("0.0.0");
+    let mut parts: Vec<&str> = numeric.split('.').collect();
     while parts.len() < 4 {
         parts.push("0");
     }
