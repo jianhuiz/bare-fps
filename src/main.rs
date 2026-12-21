@@ -5,13 +5,16 @@ use std::ffi::c_void;
 use std::mem::{size_of, zeroed};
 use std::path::PathBuf;
 use std::ptr::null_mut;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::thread::JoinHandle;
 
 use windows::core::{w, GUID, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
-    BOOLEAN, CloseHandle, GetLastError, BOOL, COLORREF, ERROR_ALREADY_EXISTS, ERROR_SUCCESS, HINSTANCE,
+    BOOLEAN, CloseHandle, GetLastError, LocalFree, BOOL, COLORREF, ERROR_ALREADY_EXISTS,
+    ERROR_FILE_NOT_FOUND, ERROR_PIPE_BUSY, ERROR_SERVICE_DOES_NOT_EXIST, ERROR_SUCCESS, HANDLE,
+    HLOCAL,
+    HINSTANCE,
     FILETIME, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
 };
 use windows::Win32::Graphics::Gdi::{
@@ -32,12 +35,45 @@ use windows::Win32::System::Diagnostics::Etw::{
     PROCESS_TRACE_MODE_RAW_TIMESTAMP, PROCESS_TRACE_MODE_REAL_TIME, PROCESSTRACE_HANDLE,
     TRACE_LEVEL_INFORMATION, TRACE_LEVEL_VERBOSE, WNODE_FLAG_TRACED_GUID,
 };
+use windows::Win32::Security::Authorization::{
+    ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+};
+use windows::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
+use windows::Win32::Storage::FileSystem::{
+    CreateFileW, ReadFile, WriteFile, FILE_ATTRIBUTE_NORMAL, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
+    FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Pipes::{
+    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, WaitNamedPipeW, PIPE_READMODE_BYTE,
+    PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
+};
+use windows::Win32::System::Services::{
+    ChangeServiceConfig2W, ChangeServiceConfigW, CloseServiceHandle, ControlService,
+    CreateServiceW, DeleteService, OpenSCManagerW, OpenServiceW, QueryServiceStatus,
+    RegisterServiceCtrlHandlerExW, SetServiceStatus, StartServiceCtrlDispatcherW, StartServiceW,
+    SC_ACTION, SC_ACTION_RESTART, SC_HANDLE, SC_MANAGER_ALL_ACCESS, SC_MANAGER_CONNECT,
+    SERVICE_ACCEPT_SHUTDOWN, SERVICE_ACCEPT_STOP, SERVICE_ALL_ACCESS, SERVICE_AUTO_START,
+    SERVICE_CONFIG_DESCRIPTION, SERVICE_CONFIG_FAILURE_ACTIONS, SERVICE_CONTROL_INTERROGATE,
+    SERVICE_CONTROL_SHUTDOWN, SERVICE_CONTROL_STOP, SERVICE_DESCRIPTIONW, SERVICE_ERROR_NORMAL,
+    SERVICE_FAILURE_ACTIONSW, SERVICE_QUERY_STATUS, SERVICE_RUNNING,
+    SERVICE_START_PENDING, SERVICE_STATUS, SERVICE_STATUS_CURRENT_STATE, SERVICE_STATUS_HANDLE,
+    SERVICE_STOPPED, SERVICE_STOP_PENDING, SERVICE_TABLE_ENTRYW,
+    SERVICE_WIN32_OWN_PROCESS,
+};
 use windows::Win32::System::Performance::{
     PdhAddEnglishCounterW, PdhCollectQueryData, PdhGetFormattedCounterArrayW, PdhOpenQueryW,
     QueryPerformanceCounter, QueryPerformanceFrequency, PDH_FMT_COUNTERVALUE_ITEM_W, PDH_FMT_DOUBLE,
 };
-use windows::Win32::System::Threading::{CreateMutexW, GetCurrentProcessId, GetSystemTimes};
+use windows::Win32::System::Registry::{
+    RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
+    HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_BINARY, REG_OPTION_NON_VOLATILE, REG_SAM_FLAGS,
+    REG_SZ,
+};
+use windows::Win32::System::Threading::{
+    CreateEventW, CreateMutexW, GetCurrentProcessId, GetExitCodeProcess, GetSystemTimes, SetEvent,
+    WaitForSingleObject,
+};
 use windows::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
@@ -45,17 +81,18 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     RegisterHotKey, UnregisterHotKey, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT,
 };
 use windows::Win32::UI::Shell::{
-    IsUserAnAdmin, Shell_NotifyIconW, ShellExecuteW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD,
-    NIM_DELETE, NOTIFYICONDATAW,
+    IsUserAnAdmin, Shell_NotifyIconW, ShellExecuteExW, ShellExecuteW, NIF_ICON, NIF_MESSAGE,
+    NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
     DispatchMessageW, GetCursorPos, GetForegroundWindow, GetMessageW, GetSystemMetrics,
     GetWindowRect, GetWindowThreadProcessId, KillTimer, LoadIconW, MessageBoxW, PostQuitMessage,
-    RegisterClassW, SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow, TrackPopupMenu,
+    RegisterClassW, RegisterWindowMessageW, SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow,
+    TrackPopupMenu,
     TranslateMessage, UpdateLayeredWindow, CS_HREDRAW, CS_VREDRAW, HMENU, HWND_TOPMOST,
     MB_ICONERROR, MB_OK, MF_SEPARATOR, MF_STRING, MSG, SM_CXSCREEN, SM_CYSCREEN,
-    SWP_NOACTIVATE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNORMAL, TPM_BOTTOMALIGN,
+    MF_CHECKED, SWP_NOACTIVATE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNORMAL, TPM_BOTTOMALIGN,
     TPM_LEFTALIGN, TPM_RIGHTBUTTON, ULW_ALPHA, WINDOW_EX_STYLE, WM_COMMAND, WM_DESTROY, WM_HOTKEY,
     WM_LBUTTONDBLCLK, WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE,
@@ -69,6 +106,11 @@ const MENU_TOGGLE: usize = 1001;
 const MENU_RELOAD: usize = 1002;
 const MENU_OPEN_CONFIG: usize = 1003;
 const MENU_EXIT: usize = 1004;
+const MENU_AUTOSTART: usize = 1005;
+const MENU_SERVICE: usize = 1006;
+// Registered "TaskbarCreated" message, so the tray icon can be re-added
+// when Explorer restarts (including right after logon).
+static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 
 const DXGI_PROVIDER: GUID = GUID::from_u128(0xca11c036_0102_4a2d_a6ad_f03cfed5d3c9);
 const D3D9_PROVIDER: GUID = GUID::from_u128(0x783aca0a_790e_4d7f_8451_aa850511c6b9);
@@ -1032,6 +1074,10 @@ fn show_tray_menu(hwnd: HWND) {
         let _ = AppendMenuW(menu, MF_STRING, MENU_TOGGLE, toggle);
         let _ = AppendMenuW(menu, MF_STRING, MENU_RELOAD, w!("Reload config"));
         let _ = AppendMenuW(menu, MF_STRING, MENU_OPEN_CONFIG, w!("Open config"));
+        let autostart_flags = if autostart_enabled() { MF_STRING | MF_CHECKED } else { MF_STRING };
+        let _ = AppendMenuW(menu, autostart_flags, MENU_AUTOSTART, w!("Start at logon"));
+        let service_label = if service_installed() { w!("Remove service") } else { w!("Install service") };
+        let _ = AppendMenuW(menu, MF_STRING, MENU_SERVICE, service_label);
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         let _ = AppendMenuW(menu, MF_STRING, MENU_EXIT, w!("Exit"));
         let mut pt = POINT::default();
@@ -1039,6 +1085,796 @@ fn show_tray_menu(hwnd: HWND) {
         let _ = SetForegroundWindow(hwnd);
         let _ = TrackPopupMenu(menu, TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd, None);
         let _ = DestroyMenu(menu);
+    }
+}
+
+// Autostart uses the per-user Run key: the entry Windows lists under
+// Settings > Apps > Startup and Task Manager's Startup apps. Explorer
+// launches it unelevated at logon and the overlay then requests UAC
+// elevation itself, so this prompts once per logon. The StartupApproved
+// value is the on/off flag Settings and Task Manager write; its first
+// byte is even when enabled (0x02) and odd when disabled (0x03).
+const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+const STARTUP_APPROVED_RUN_KEY: &str =
+    r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
+const AUTOSTART_VALUE_NAME: &str = "bare-fps";
+
+struct RegKey(HKEY);
+
+impl Drop for RegKey {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = RegCloseKey(self.0);
+        }
+    }
+}
+
+fn open_reg_key(path: &str, access: REG_SAM_FLAGS, create: bool) -> Option<RegKey> {
+    let path_w = wide(path);
+    let mut key = HKEY::default();
+    let result = unsafe {
+        if create {
+            RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                PCWSTR(path_w.as_ptr()),
+                0,
+                PCWSTR::null(),
+                REG_OPTION_NON_VOLATILE,
+                access,
+                None,
+                &mut key,
+                None,
+            )
+        } else {
+            RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                PCWSTR(path_w.as_ptr()),
+                0,
+                access,
+                &mut key,
+            )
+        }
+    };
+    if result == ERROR_SUCCESS {
+        Some(RegKey(key))
+    } else {
+        None
+    }
+}
+
+fn reg_query_bytes(key: &RegKey, name: &str) -> Option<Vec<u8>> {
+    let name_w = wide(name);
+    let mut len: u32 = 0;
+    let result = unsafe {
+        RegQueryValueExW(
+            key.0,
+            PCWSTR(name_w.as_ptr()),
+            None,
+            None,
+            None,
+            Some(&mut len),
+        )
+    };
+    if result != ERROR_SUCCESS || len == 0 {
+        return None;
+    }
+    let mut buf = vec![0u8; len as usize];
+    let result = unsafe {
+        RegQueryValueExW(
+            key.0,
+            PCWSTR(name_w.as_ptr()),
+            None,
+            None,
+            Some(buf.as_mut_ptr()),
+            Some(&mut len),
+        )
+    };
+    if result != ERROR_SUCCESS {
+        return None;
+    }
+    buf.truncate(len as usize);
+    Some(buf)
+}
+
+fn reg_set_bytes(
+    key: &RegKey,
+    name: &str,
+    value_type: windows::Win32::System::Registry::REG_VALUE_TYPE,
+    bytes: &[u8],
+) -> bool {
+    let name_w = wide(name);
+    unsafe {
+        RegSetValueExW(
+            key.0,
+            PCWSTR(name_w.as_ptr()),
+            0,
+            value_type,
+            Some(bytes),
+        ) == ERROR_SUCCESS
+    }
+}
+
+fn reg_delete_value(key: &RegKey, name: &str) -> bool {
+    let name_w = wide(name);
+    let result = unsafe { RegDeleteValueW(key.0, PCWSTR(name_w.as_ptr())) };
+    result == ERROR_SUCCESS || result == ERROR_FILE_NOT_FOUND
+}
+
+// Enabled only when the Run value points at this exe and Settings /
+// Task Manager have not switched it off, so moving the exe or disabling
+// it there shows the menu unchecked and one click turns it back on.
+fn autostart_enabled() -> bool {
+    let Ok(exe) = std::env::current_exe() else { return false };
+    let Some(run_key) = open_reg_key(RUN_KEY, KEY_READ, false) else { return false };
+    let Some(bytes) = reg_query_bytes(&run_key, AUTOSTART_VALUE_NAME) else { return false };
+    let units: Vec<u16> = bytes
+        .chunks_exact(2)
+        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .collect();
+    let command = String::from_utf16_lossy(&units);
+    let command = command.trim_end_matches('\0').trim().trim_matches('"');
+    if !command.eq_ignore_ascii_case(&exe.to_string_lossy()) {
+        return false;
+    }
+    if let Some(approved_key) = open_reg_key(STARTUP_APPROVED_RUN_KEY, KEY_READ, false) {
+        if let Some(flag) = reg_query_bytes(&approved_key, AUTOSTART_VALUE_NAME) {
+            if flag.first().map(|b| b & 1 == 1).unwrap_or(false) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn set_autostart(enabled: bool) -> bool {
+    let Some(run_key) = open_reg_key(RUN_KEY, KEY_SET_VALUE, true) else { return false };
+    let Some(approved_key) = open_reg_key(STARTUP_APPROVED_RUN_KEY, KEY_SET_VALUE, true) else {
+        return false;
+    };
+    if enabled {
+        let Ok(exe) = std::env::current_exe() else { return false };
+        let command = format!("\"{}\"", exe.to_string_lossy());
+        let command_w = wide(&command);
+        let command_bytes: Vec<u8> = command_w.iter().flat_map(|u| u.to_le_bytes()).collect();
+        // Same enabled flag Windows itself writes: 0x02 plus zero padding.
+        let mut flag = [0u8; 12];
+        flag[0] = 0x02;
+        reg_set_bytes(&run_key, AUTOSTART_VALUE_NAME, REG_SZ, &command_bytes)
+            && reg_set_bytes(&approved_key, AUTOSTART_VALUE_NAME, REG_BINARY, &flag)
+    } else {
+        reg_delete_value(&run_key, AUTOSTART_VALUE_NAME)
+            && reg_delete_value(&approved_key, AUTOSTART_VALUE_NAME)
+    }
+}
+
+fn toggle_autostart() {
+    if !set_autostart(!autostart_enabled()) {
+        unsafe {
+            MessageBoxW(
+                HWND::default(),
+                w!("Failed to update the \"Start at logon\" startup entry."),
+                w!("Bare FPS"),
+                MB_OK | MB_ICONERROR,
+            );
+        }
+    }
+}
+
+// ---- Service (Steam-style split) ----
+//
+// ETW present events need administrator rights, so the privileged half
+// runs as a Windows service under LocalSystem, installed once with a
+// single UAC prompt. The overlay itself stays unelevated: it autostarts
+// through the Run key above (Settings > Apps > Startup), tells the
+// service the foreground PID over a named pipe, and gets the FPS back.
+// No UAC prompt at logon, and no scheduled task.
+//
+// Installing copies the exe to %ProgramFiles%\Bare FPS and points the
+// service there, so a standard user cannot replace the binary a SYSTEM
+// service runs. The pipe only answers "FPS for this PID", nothing else.
+const SERVICE_NAME: &str = "BareFpsService";
+const SERVICE_DISPLAY_NAME: &str = "Bare FPS Service";
+const PIPE_NAME: &str = r"\\.\pipe\bare-fps";
+
+struct OwnedHandle(HANDLE);
+
+impl Drop for OwnedHandle {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+struct ScHandle(SC_HANDLE);
+
+impl Drop for ScHandle {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            unsafe {
+                let _ = CloseServiceHandle(self.0);
+            }
+        }
+    }
+}
+
+fn win32_error_code(err: &windows::core::Error) -> u32 {
+    // FACILITY_WIN32 HRESULTs keep the Win32 code in the low word.
+    (err.code().0 as u32) & 0xffff
+}
+
+fn service_installed() -> bool {
+    unsafe {
+        let Ok(scm) = OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CONNECT) else {
+            return false;
+        };
+        let _scm = ScHandle(scm);
+        let name_w = wide(SERVICE_NAME);
+        match OpenServiceW(scm, PCWSTR(name_w.as_ptr()), SERVICE_QUERY_STATUS) {
+            Ok(service) => {
+                let _service = ScHandle(service);
+                true
+            }
+            // Anything other than "does not exist" (e.g. access denied)
+            // means the service is there.
+            Err(err) => win32_error_code(&err) != ERROR_SERVICE_DOES_NOT_EXIST.0,
+        }
+    }
+}
+
+fn service_state(service: &ScHandle) -> Option<SERVICE_STATUS_CURRENT_STATE> {
+    let mut status = SERVICE_STATUS::default();
+    unsafe { QueryServiceStatus(service.0, &mut status) }
+        .ok()
+        .map(|_| status.dwCurrentState)
+}
+
+fn wait_service_state(service: &ScHandle, wanted: SERVICE_STATUS_CURRENT_STATE) -> bool {
+    for _ in 0..50 {
+        if service_state(service) == Some(wanted) {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    service_state(service) == Some(wanted)
+}
+
+fn stop_service(service: &ScHandle) -> bool {
+    if service_state(service) == Some(SERVICE_STOPPED) {
+        return true;
+    }
+    let mut status = SERVICE_STATUS::default();
+    let _ = unsafe { ControlService(service.0, SERVICE_CONTROL_STOP, &mut status) };
+    wait_service_state(service, SERVICE_STOPPED)
+}
+
+fn service_install_path() -> PathBuf {
+    let program_files =
+        std::env::var_os("ProgramFiles").unwrap_or_else(|| r"C:\Program Files".into());
+    PathBuf::from(program_files)
+        .join("Bare FPS")
+        .join("bare-fps.exe")
+}
+
+fn install_service_elevated() -> bool {
+    unsafe {
+        let Ok(scm) = OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_ALL_ACCESS)
+        else {
+            return false;
+        };
+        let _scm = ScHandle(scm);
+        let name_w = wide(SERVICE_NAME);
+        let existing = OpenServiceW(scm, PCWSTR(name_w.as_ptr()), SERVICE_ALL_ACCESS)
+            .ok()
+            .map(ScHandle);
+        if let Some(service) = &existing {
+            // Stop first so the installed copy can be replaced.
+            if !stop_service(service) {
+                return false;
+            }
+        }
+
+        let dest = service_install_path();
+        if let Some(dir) = dest.parent() {
+            if std::fs::create_dir_all(dir).is_err() {
+                return false;
+            }
+        }
+        let Ok(current) = std::env::current_exe() else { return false };
+        let same_file = current
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&dest.to_string_lossy());
+        if !same_file && std::fs::copy(&current, &dest).is_err() {
+            return false;
+        }
+
+        let binary_w = wide(&format!("\"{}\" --service", dest.to_string_lossy()));
+        let display_w = wide(SERVICE_DISPLAY_NAME);
+        let service = match existing {
+            Some(service) => {
+                let changed = ChangeServiceConfigW(
+                    service.0,
+                    SERVICE_WIN32_OWN_PROCESS,
+                    SERVICE_AUTO_START,
+                    SERVICE_ERROR_NORMAL,
+                    PCWSTR(binary_w.as_ptr()),
+                    PCWSTR::null(),
+                    None,
+                    PCWSTR::null(),
+                    PCWSTR::null(),
+                    PCWSTR::null(),
+                    PCWSTR(display_w.as_ptr()),
+                );
+                if changed.is_err() {
+                    return false;
+                }
+                service
+            }
+            None => match CreateServiceW(
+                scm,
+                PCWSTR(name_w.as_ptr()),
+                PCWSTR(display_w.as_ptr()),
+                SERVICE_ALL_ACCESS,
+                SERVICE_WIN32_OWN_PROCESS,
+                SERVICE_AUTO_START,
+                SERVICE_ERROR_NORMAL,
+                PCWSTR(binary_w.as_ptr()),
+                PCWSTR::null(),
+                None,
+                PCWSTR::null(),
+                PCWSTR::null(),
+                PCWSTR::null(),
+            ) {
+                Ok(service) => ScHandle(service),
+                Err(_) => return false,
+            },
+        };
+
+        let mut description_w = wide("Reads ETW frame events for the Bare FPS overlay.");
+        let description = SERVICE_DESCRIPTIONW {
+            lpDescription: PWSTR(description_w.as_mut_ptr()),
+        };
+        let _ = ChangeServiceConfig2W(
+            service.0,
+            SERVICE_CONFIG_DESCRIPTION,
+            Some(&description as *const _ as *const c_void),
+        );
+        let mut actions = [SC_ACTION {
+            Type: SC_ACTION_RESTART,
+            Delay: 5000,
+        }; 3];
+        let failure = SERVICE_FAILURE_ACTIONSW {
+            dwResetPeriod: 86400,
+            lpRebootMsg: PWSTR::null(),
+            lpCommand: PWSTR::null(),
+            cActions: actions.len() as u32,
+            lpsaActions: actions.as_mut_ptr(),
+        };
+        let _ = ChangeServiceConfig2W(
+            service.0,
+            SERVICE_CONFIG_FAILURE_ACTIONS,
+            Some(&failure as *const _ as *const c_void),
+        );
+
+        if service_state(&service) != Some(SERVICE_RUNNING) {
+            let _ = StartServiceW(service.0, None);
+        }
+        wait_service_state(&service, SERVICE_RUNNING)
+    }
+}
+
+fn uninstall_service_elevated() -> bool {
+    let deleted = unsafe {
+        let Ok(scm) = OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_ALL_ACCESS)
+        else {
+            return false;
+        };
+        let _scm = ScHandle(scm);
+        let name_w = wide(SERVICE_NAME);
+        match OpenServiceW(scm, PCWSTR(name_w.as_ptr()), SERVICE_ALL_ACCESS) {
+            Ok(service) => {
+                let service = ScHandle(service);
+                stop_service(&service) && DeleteService(service.0).is_ok()
+            }
+            Err(err) => win32_error_code(&err) == ERROR_SERVICE_DOES_NOT_EXIST.0,
+        }
+    };
+    if deleted {
+        let dest = service_install_path();
+        let _ = std::fs::remove_file(&dest);
+        if let Some(dir) = dest.parent() {
+            let _ = std::fs::remove_dir(dir);
+        }
+    }
+    deleted
+}
+
+fn relaunch_elevated_wait(arg: &str) -> Option<u32> {
+    let exe = std::env::current_exe().ok()?;
+    let exe_w = wide(&exe.to_string_lossy());
+    let arg_w = wide(arg);
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOCLOSEPROCESS,
+        hwnd: HWND::default(),
+        lpVerb: w!("runas"),
+        lpFile: PCWSTR(exe_w.as_ptr()),
+        lpParameters: PCWSTR(arg_w.as_ptr()),
+        lpDirectory: PCWSTR::null(),
+        nShow: SW_SHOWNORMAL.0,
+        ..unsafe { zeroed() }
+    };
+    unsafe {
+        ShellExecuteExW(&mut info).ok()?;
+        if info.hProcess.is_invalid() {
+            return None;
+        }
+        let process = OwnedHandle(info.hProcess);
+        WaitForSingleObject(process.0, u32::MAX);
+        let mut code = 1u32;
+        GetExitCodeProcess(process.0, &mut code).ok()?;
+        Some(code)
+    }
+}
+
+fn install_service() -> bool {
+    if unsafe { IsUserAnAdmin().as_bool() } {
+        install_service_elevated()
+    } else {
+        relaunch_elevated_wait("--install-service") == Some(0)
+    }
+}
+
+fn uninstall_service() -> bool {
+    if unsafe { IsUserAnAdmin().as_bool() } {
+        uninstall_service_elevated()
+    } else {
+        relaunch_elevated_wait("--uninstall-service") == Some(0)
+    }
+}
+
+fn message_box(text: &str, error: bool) {
+    let text_w = wide(text);
+    unsafe {
+        MessageBoxW(
+            HWND::default(),
+            PCWSTR(text_w.as_ptr()),
+            w!("Bare FPS"),
+            if error { MB_OK | MB_ICONERROR } else { MB_OK },
+        );
+    }
+}
+
+fn toggle_service() {
+    if service_installed() {
+        if uninstall_service() {
+            set_autostart(false);
+            message_box("Bare FPS service removed.", false);
+        } else {
+            message_box("Failed to remove the Bare FPS service.", true);
+        }
+    } else if install_service() {
+        set_autostart(true);
+        message_box(
+            "Bare FPS service installed and running.\nStart at logon is on; no UAC prompt at logon.",
+            false,
+        );
+    } else {
+        message_box("Failed to install the Bare FPS service.", true);
+    }
+}
+
+// Named-pipe IPC: the overlay sends a foreground PID (u32 LE) and the
+// service answers FPS tenths and last-frame age in ms (two u32 LE).
+fn pipe_security_attributes() -> Option<(SECURITY_ATTRIBUTES, PSECURITY_DESCRIPTOR)> {
+    // SYSTEM and Administrators full control; authenticated users may
+    // read/write, which is all the overlay needs to ask for an FPS.
+    let sddl = w!("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;AU)");
+    let mut descriptor = PSECURITY_DESCRIPTOR::default();
+    unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl,
+            SDDL_REVISION_1,
+            &mut descriptor,
+            None,
+        )
+        .ok()?;
+    }
+    let attrs = SECURITY_ATTRIBUTES {
+        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: descriptor.0,
+        bInheritHandle: BOOL(0),
+    };
+    Some((attrs, descriptor))
+}
+
+fn serve_pipe_client(handle: HANDLE) {
+    let _handle = OwnedHandle(handle);
+    let mut request = [0u8; 4];
+    let mut read = 0u32;
+    let read_ok = unsafe {
+        ReadFile(handle, Some(&mut request), Some(&mut read), None).is_ok() && read == 4
+    };
+    if !read_ok {
+        unsafe {
+            let _ = DisconnectNamedPipe(handle);
+        }
+        return;
+    }
+    let pid = u32::from_le_bytes(request);
+    if pid != 0 && TARGET_PID.swap(pid, Ordering::Relaxed) != pid {
+        FPS_TENTHS.store(0, Ordering::Relaxed);
+        LAST_FRAME_QPC.store(0, Ordering::Relaxed);
+        if let Ok(mut c) = counter().lock() {
+            *c = Counter::default();
+        }
+    }
+    let freq = QPC_FREQ.load(Ordering::Relaxed).max(1);
+    let last = LAST_FRAME_QPC.load(Ordering::Relaxed);
+    let age_ms = if last == 0 {
+        u32::MAX
+    } else {
+        ((qpc_now().saturating_sub(last)) as u128 * 1000 / freq as u128).min(u32::MAX as u128)
+            as u32
+    };
+    let mut response = [0u8; 8];
+    response[..4].copy_from_slice(&FPS_TENTHS.load(Ordering::Relaxed).to_le_bytes());
+    response[4..].copy_from_slice(&age_ms.to_le_bytes());
+    let mut written = 0u32;
+    unsafe {
+        let _ = WriteFile(handle, Some(&response), Some(&mut written), None);
+        let _ = DisconnectNamedPipe(handle);
+    }
+}
+
+fn pipe_server_loop() {
+    let name_w = wide(PIPE_NAME);
+    loop {
+        let Some((attrs, descriptor)) = pipe_security_attributes() else {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            continue;
+        };
+        let handle = unsafe {
+            CreateNamedPipeW(
+                PCWSTR(name_w.as_ptr()),
+                PIPE_ACCESS_DUPLEX,
+                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+                PIPE_UNLIMITED_INSTANCES,
+                64,
+                64,
+                0,
+                Some(&attrs),
+            )
+        };
+        unsafe {
+            let _ = LocalFree(HLOCAL(descriptor.0));
+        }
+        if handle.is_invalid() {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            continue;
+        }
+        // Blocks until a client connects; ERROR_PIPE_CONNECTED also means
+        // a client is already there.
+        let connected = unsafe { ConnectNamedPipe(handle, None) };
+        if connected.is_ok()
+            || unsafe { GetLastError() } == windows::Win32::Foundation::ERROR_PIPE_CONNECTED
+        {
+            // HANDLE is not Send; pass the raw value to the worker thread.
+            let raw = handle.0 as usize;
+            std::thread::spawn(move || serve_pipe_client(HANDLE(raw as *mut c_void)));
+        } else {
+            let _handle = OwnedHandle(handle);
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    }
+}
+
+fn query_service_fps(pid: u32) -> Option<(u32, u32)> {
+    let name_w = wide(PIPE_NAME);
+    let handle = unsafe {
+        match CreateFileW(
+            PCWSTR(name_w.as_ptr()),
+            (FILE_GENERIC_READ | FILE_GENERIC_WRITE).0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            None,
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL,
+            None,
+        ) {
+            Ok(handle) => handle,
+            Err(err) if win32_error_code(&err) == ERROR_PIPE_BUSY.0 => {
+                let _ = WaitNamedPipeW(PCWSTR(name_w.as_ptr()), 100);
+                CreateFileW(
+                    PCWSTR(name_w.as_ptr()),
+                    (FILE_GENERIC_READ | FILE_GENERIC_WRITE).0,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE,
+                    None,
+                    OPEN_EXISTING,
+                    FILE_ATTRIBUTE_NORMAL,
+                    None,
+                )
+                .ok()?
+            }
+            Err(_) => return None,
+        }
+    };
+    let _handle = OwnedHandle(handle);
+    let mut written = 0u32;
+    unsafe {
+        WriteFile(handle, Some(&pid.to_le_bytes()), Some(&mut written), None).ok()?;
+    }
+    if written != 4 {
+        return None;
+    }
+    let mut response = [0u8; 8];
+    let mut read = 0u32;
+    unsafe {
+        ReadFile(handle, Some(&mut response), Some(&mut read), None).ok()?;
+    }
+    if read != 8 {
+        return None;
+    }
+    Some((
+        u32::from_le_bytes(response[..4].try_into().ok()?),
+        u32::from_le_bytes(response[4..].try_into().ok()?),
+    ))
+}
+
+// Overlay side: poll the service for the foreground PID's FPS and publish
+// it where update_overlay already reads it.
+fn fps_client_loop() {
+    loop {
+        let pid = TARGET_PID.load(Ordering::Relaxed);
+        let mut delay_ms = 200;
+        if pid != 0 {
+            match query_service_fps(pid) {
+                Some((fps10, age_ms)) => {
+                    FPS_TENTHS.store(fps10, Ordering::Relaxed);
+                    if age_ms == u32::MAX {
+                        LAST_FRAME_QPC.store(0, Ordering::Relaxed);
+                    } else {
+                        let freq = QPC_FREQ.load(Ordering::Relaxed).max(1);
+                        let age_ticks = freq * age_ms as u64 / 1000;
+                        LAST_FRAME_QPC
+                            .store(qpc_now().saturating_sub(age_ticks), Ordering::Relaxed);
+                    }
+                }
+                // Service not installed or not running yet; retry slower.
+                None => delay_ms = 1000,
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+    }
+}
+
+static SERVICE_STATUS_HANDLE_RAW: AtomicUsize = AtomicUsize::new(0);
+static SERVICE_STOP_EVENT_RAW: AtomicUsize = AtomicUsize::new(0);
+static SERVICE_CHECKPOINT: AtomicU32 = AtomicU32::new(0);
+
+fn report_service_status(state: SERVICE_STATUS_CURRENT_STATE, exit_code: u32) {
+    let raw = SERVICE_STATUS_HANDLE_RAW.load(Ordering::Relaxed);
+    if raw == 0 {
+        return;
+    }
+    let pending = state == SERVICE_START_PENDING || state == SERVICE_STOP_PENDING;
+    let status = SERVICE_STATUS {
+        dwServiceType: SERVICE_WIN32_OWN_PROCESS,
+        dwCurrentState: state,
+        dwControlsAccepted: if state == SERVICE_RUNNING {
+            SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN
+        } else {
+            0
+        },
+        dwWin32ExitCode: exit_code,
+        dwServiceSpecificExitCode: 0,
+        dwCheckPoint: if pending {
+            SERVICE_CHECKPOINT.fetch_add(1, Ordering::Relaxed) + 1
+        } else {
+            0
+        },
+        dwWaitHint: if pending { 5000 } else { 0 },
+    };
+    unsafe {
+        let _ = SetServiceStatus(
+            SERVICE_STATUS_HANDLE(raw as *mut c_void),
+            &status,
+        );
+    }
+}
+
+unsafe extern "system" fn service_control_handler(
+    control: u32,
+    _event_type: u32,
+    _event_data: *mut c_void,
+    _context: *mut c_void,
+) -> u32 {
+    match control {
+        SERVICE_CONTROL_STOP | SERVICE_CONTROL_SHUTDOWN => {
+            report_service_status(SERVICE_STOP_PENDING, 0);
+            let raw = SERVICE_STOP_EVENT_RAW.load(Ordering::Relaxed);
+            if raw != 0 {
+                unsafe {
+                    let _ = SetEvent(HANDLE(raw as *mut c_void));
+                }
+            }
+            0
+        }
+        SERVICE_CONTROL_INTERROGATE => 0,
+        _ => 120, // ERROR_CALL_NOT_IMPLEMENTED
+    }
+}
+
+unsafe extern "system" fn service_main(_argc: u32, _argv: *mut PWSTR) {
+    let name_w = wide(SERVICE_NAME);
+    let Ok(status_handle) = (unsafe {
+        RegisterServiceCtrlHandlerExW(
+            PCWSTR(name_w.as_ptr()),
+            Some(service_control_handler),
+            None,
+        )
+    }) else {
+        return;
+    };
+    SERVICE_STATUS_HANDLE_RAW.store(status_handle.0 as usize, Ordering::Relaxed);
+    report_service_status(SERVICE_START_PENDING, 0);
+
+    let Ok(stop_event) = (unsafe { CreateEventW(None, BOOL(1), BOOL(0), PCWSTR::null()) })
+    else {
+        report_service_status(SERVICE_STOPPED, 1);
+        return;
+    };
+    SERVICE_STOP_EVENT_RAW.store(stop_event.0 as usize, Ordering::Relaxed);
+    let _stop_event = OwnedHandle(stop_event);
+
+    let mut freq = 0i64;
+    unsafe {
+        let _ = QueryPerformanceFrequency(&mut freq);
+    }
+    QPC_FREQ.store(freq.max(1) as u64, Ordering::Relaxed);
+
+    match EtwSession::start() {
+        Ok(session) => {
+            if let Ok(mut s) = etw_session().lock() {
+                *s = Some(session);
+            }
+        }
+        Err(code) => {
+            report_service_status(SERVICE_STOPPED, code);
+            return;
+        }
+    }
+
+    std::thread::spawn(pipe_server_loop);
+    report_service_status(SERVICE_RUNNING, 0);
+
+    unsafe {
+        WaitForSingleObject(stop_event, u32::MAX);
+    }
+    if let Ok(mut s) = etw_session().lock() {
+        if let Some(mut session) = s.take() {
+            session.stop();
+        }
+    }
+    report_service_status(SERVICE_STOPPED, 0);
+}
+
+fn run_service() -> i32 {
+    let mut name_w = wide(SERVICE_NAME);
+    let table = [
+        SERVICE_TABLE_ENTRYW {
+            lpServiceName: PWSTR(name_w.as_mut_ptr()),
+            lpServiceProc: Some(service_main),
+        },
+        SERVICE_TABLE_ENTRYW {
+            lpServiceName: PWSTR::null(),
+            lpServiceProc: None,
+        },
+    ];
+    match unsafe { StartServiceCtrlDispatcherW(table.as_ptr()) } {
+        Ok(()) => 0,
+        Err(err) => win32_error_code(&err) as i32,
     }
 }
 
@@ -1051,6 +1887,11 @@ fn open_config() {
 }
 
 unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if msg != 0 && msg == TASKBAR_CREATED.load(Ordering::Relaxed) {
+        let data = tray_data(hwnd);
+        let _ = Shell_NotifyIconW(NIM_ADD, &data);
+        return LRESULT(0);
+    }
     match msg {
         WM_TIMER => {
             update_overlay(hwnd);
@@ -1093,6 +1934,8 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                     update_overlay(hwnd);
                 }
                 MENU_OPEN_CONFIG => open_config(),
+                MENU_AUTOSTART => toggle_autostart(),
+                MENU_SERVICE => toggle_service(),
                 MENU_EXIT => { let _ = DestroyWindow(hwnd); }
                 _ => {}
             }
@@ -1104,11 +1947,6 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             let _ = UnregisterHotKey(hwnd, HOTKEY_EXIT);
             let data = tray_data(hwnd);
             let _ = Shell_NotifyIconW(NIM_DELETE, &data);
-            if let Ok(mut s) = etw_session().lock() {
-                if let Some(mut session) = s.take() {
-                    session.stop();
-                }
-            }
             PostQuitMessage(0);
             LRESULT(0)
         }
@@ -1116,28 +1954,27 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
     }
 }
 
-fn relaunch_elevated() -> bool {
-    let Ok(exe) = std::env::current_exe() else { return false };
-    let exe_w = wide(&exe.to_string_lossy());
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let args_w = wide(&args.join(" "));
-    let result = unsafe {
-        ShellExecuteW(HWND::default(), w!("runas"), PCWSTR(exe_w.as_ptr()), PCWSTR(args_w.as_ptr()), PCWSTR::null(), SW_SHOWNORMAL)
-    };
-    result.0 as isize > 32
-}
-
 fn main() {
+    // One exe, three modes: the overlay (no arguments), the ETW service
+    // (--service, run by the Service Control Manager as LocalSystem),
+    // and service install/uninstall (--install-service /
+    // --uninstall-service, elevated once through UAC).
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|a| a == "--service") {
+        std::process::exit(run_service());
+    }
+    if args.iter().any(|a| a == "--install-service") {
+        std::process::exit(if install_service() { 0 } else { 1 });
+    }
+    if args.iter().any(|a| a == "--uninstall-service") {
+        std::process::exit(if uninstall_service() { 0 } else { 1 });
+    }
+
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
-    if !unsafe { IsUserAnAdmin().as_bool() } {
-        if relaunch_elevated() { return; }
-        unsafe {
-            MessageBoxW(HWND::default(), w!("Administrator rights are required to read ETW frame events."), w!("Bare FPS"), MB_OK | MB_ICONERROR);
-        }
-        return;
-    }
+    // The overlay runs unelevated; the service reads ETW for it. Without
+    // the service installed the FPS shows "-" (tray menu: Install service).
     let mutex = unsafe { CreateMutexW(None, BOOL(0), w!("Local\\BareFps")) };
     if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS { return; }
     let mutex = mutex.ok();
@@ -1146,21 +1983,10 @@ fn main() {
     unsafe { let _ = QueryPerformanceFrequency(&mut freq); }
     QPC_FREQ.store(freq.max(1) as u64, Ordering::Relaxed);
     let _ = config();
-
-    match EtwSession::start() {
-        Ok(session) => {
-            if let Ok(mut s) = etw_session().lock() { *s = Some(session); }
-        }
-        Err(code) => {
-            let msg = wide(&format!("Failed to start ETW session (error {}).", code));
-            unsafe {
-                MessageBoxW(HWND::default(), PCWSTR(msg.as_ptr()), w!("Bare FPS"), MB_OK | MB_ICONERROR);
-            }
-            return;
-        }
-    }
+    std::thread::spawn(fps_client_loop);
 
     unsafe {
+        TASKBAR_CREATED.store(RegisterWindowMessageW(w!("TaskbarCreated")), Ordering::Relaxed);
         let instance: HINSTANCE = GetModuleHandleW(PCWSTR::null()).unwrap_or_default().into();
         let class_name = w!("BareFpsWindow");
         let wc = WNDCLASSW {
