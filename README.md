@@ -23,7 +23,7 @@ It listens to three kinds of ETW present events:
 
 Each foreground process uses a single counting source to avoid double-counting DXGI and DxgKrnl. Presents are grouped by swapchain and only the busiest chain counts, so games with a separate UI/video swapchain do not read high. FPS is computed from present timestamps over roughly the last second. If no new frame arrives for about 1.5 seconds it shows `-`.
 
-Real-time ETW present events require administrator rights under the default Windows configuration, so a small Windows service (the same exe run with `--service`, as LocalSystem) reads them and passes the FPS to the unelevated overlay over a named pipe. Install it once from the tray menu (**Install service**, one UAC prompt); installing copies the exe to `Program Files\Bare FPS` so a standard user cannot replace the binary the service runs. Without the service the FPS shows `-`.
+Real-time ETW present events require administrator rights under the default Windows configuration, so a small Windows service (the same exe run with `--service`, as LocalSystem) reads them and passes the FPS to the unelevated overlay over a named pipe. Install it once from the tray menu (**Install service**, one UAC prompt); installing copies the exe to `Program Files\Bare FPS` so a standard user cannot replace the binary the service runs. Without the service, run the overlay as administrator and it reads ETW itself; unelevated without the service, the FPS shows `-`.
 
 ## Configuration
 
