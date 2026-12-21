@@ -1959,6 +1959,23 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
     }
 }
 
+fn relaunch_elevated() -> bool {
+    let Ok(exe) = std::env::current_exe() else { return false };
+    let exe_w = wide(&exe.to_string_lossy());
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: 0,
+        hwnd: HWND::default(),
+        lpVerb: w!("runas"),
+        lpFile: PCWSTR(exe_w.as_ptr()),
+        lpParameters: PCWSTR::null(),
+        lpDirectory: PCWSTR::null(),
+        nShow: SW_SHOWNORMAL.0,
+        ..unsafe { zeroed() }
+    };
+    unsafe { ShellExecuteExW(&mut info).is_ok() }
+}
+
 fn main() {
     // One exe, three modes: the overlay (no arguments), the ETW service
     // (--service, run by the Service Control Manager as LocalSystem),
@@ -1978,9 +1995,14 @@ fn main() {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
-    // The overlay normally runs unelevated and the service reads ETW for
-    // it. Run as administrator instead and it reads ETW itself, no
-    // service needed. Unelevated without the service, FPS shows "-".
+    // Elevated, the overlay reads ETW itself. Unelevated with the service
+    // installed, the service reads ETW for it. Unelevated without the
+    // service, relaunch elevated (the pre-service behavior; silent when
+    // UAC is off, one prompt otherwise). If the user declines, keep
+    // running unelevated: CPU/GPU still show, FPS shows "-".
+    if !unsafe { IsUserAnAdmin().as_bool() } && !service_installed() && relaunch_elevated() {
+        return;
+    }
     let mutex = unsafe { CreateMutexW(None, BOOL(0), w!("Local\\BareFps")) };
     if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS { return; }
     let mutex = mutex.ok();
