@@ -145,6 +145,9 @@ struct Config {
     show_gpu: bool,
     show_min: bool,
     show_vram: bool,
+    show_graph: bool,
+    graph_layout: String,
+    graph_width: i32,
     fps_warn: u32,
     fps_bad: u32,
     warn_color: (u8, u8, u8),
@@ -172,10 +175,13 @@ impl Default for Config {
             offset_y: 8,
             only_borderless_fullscreen: false,
             show_dash: true,
-            show_cpu: true,
-            show_gpu: true,
+            show_cpu: false,
+            show_gpu: false,
             show_min: true,
             show_vram: false,
+            show_graph: false,
+            graph_layout: "below".to_string(),
+            graph_width: 180,
             fps_warn: 50,
             fps_bad: 30,
             warn_color: (255, 214, 10),
@@ -255,6 +261,9 @@ fn load_config() -> Config {
             "show_gpu" => if let Some(v) = parse_bool(value) { cfg.show_gpu = v; },
             "show_min" => if let Some(v) = parse_bool(value) { cfg.show_min = v; },
             "show_vram" => if let Some(v) = parse_bool(value) { cfg.show_vram = v; },
+            "show_graph" => if let Some(v) = parse_bool(value) { cfg.show_graph = v; },
+            "graph_layout" => cfg.graph_layout = value.to_ascii_lowercase(),
+            "graph_width" => if let Ok(v) = value.parse() { cfg.graph_width = v; },
             "fps_warn" => if let Ok(v) = value.parse() { cfg.fps_warn = v; },
             "fps_bad" => if let Ok(v) = value.parse() { cfg.fps_bad = v; },
             "warn_color" => if let Some(v) = parse_color(value) { cfg.warn_color = v; },
@@ -269,6 +278,7 @@ fn load_config() -> Config {
     cfg.update_interval_ms = cfg.update_interval_ms.clamp(100, 2000);
     cfg.offset_x = cfg.offset_x.clamp(0, 2000);
     cfg.offset_y = cfg.offset_y.clamp(0, 2000);
+    cfg.graph_width = cfg.graph_width.clamp(60, 600);
     cfg
 }
 
@@ -286,6 +296,9 @@ static VISIBLE: AtomicBool = AtomicBool::new(true);
 static LAST_RENDER_KEY: Mutex<String> = Mutex::new(String::new());
 static LAST_RECT: Mutex<(i32, i32, i32, i32)> = Mutex::new((i32::MIN, i32::MIN, 0, 0));
 static WINDOW_SHOWN: AtomicBool = AtomicBool::new(false);
+// (fps tenths, min tenths) sampled once a second, last 90 s, Steam-style.
+static GRAPH_HISTORY: Mutex<(std::collections::VecDeque<(u32, u32)>, u64)> =
+    Mutex::new((std::collections::VecDeque::new(), 0));
 
 #[derive(Default)]
 struct DisplayState {
@@ -751,10 +764,93 @@ fn fps_color(text: &str, cfg: &Config) -> (u8, u8, u8) {
     cfg.color
 }
 
+// Returns (panel width, panel height, graph rect as x/y/w/h unscaled).
+// The graph is as tall as the text row; layout "right" puts it beside
+// the text on one line, "below" puts it under the text on a second line.
+fn panel_size(cfg: &Config, text_w: i32, text_h: i32, pad_x: i32, pad_y: i32) -> (i32, i32, (i32, i32, i32, i32)) {
+    let graph_h = (text_h - pad_y * 2).max(8);
+    if !cfg.show_graph {
+        return (text_w, text_h, (0, 0, 0, 0));
+    }
+    if cfg.graph_layout == "right" {
+        let gx = text_w - pad_x + 12;
+        (gx + cfg.graph_width + pad_x, text_h, (gx, pad_y, cfg.graph_width, graph_h))
+    } else {
+        let gy = text_h - pad_y + 4;
+        (text_w, gy + graph_h + pad_y, (pad_x, gy, text_w - pad_x * 2, graph_h))
+    }
+}
+
+fn blend_px(hi: &mut [u32], sw: i32, sh: i32, x: i32, y: i32, color: (u8, u8, u8), alpha: u32, opacity: u32) {
+    if x < 0 || y < 0 || x >= sw || y >= sh || alpha == 0 { return; }
+    let i = (y * sw + x) as usize;
+    let p = hi[i];
+    let (pa, pr, pg, pb) = ((p >> 24) & 0xff, (p >> 16) & 0xff, (p >> 8) & 0xff, p & 0xff);
+    let a = alpha * opacity / 255;
+    let inv = 255 - a;
+    let out_a = a + pa * inv / 255;
+    let r = color.0 as u32 * a / 255 + pr * inv / 255;
+    let g = color.1 as u32 * a / 255 + pg * inv / 255;
+    let b = color.2 as u32 * a / 255 + pb * inv / 255;
+    hi[i] = (out_a << 24) | (r << 16) | (g << 8) | b;
+}
+
+fn draw_graph(hi: &mut [u32], sw: i32, sh: i32, cfg: &Config, rect: (i32, i32, i32, i32), scale: i32) {
+    // Steam-style: one point per second over the last 90 s, green FPS
+    // line, red tick down to the min when it falls below half the FPS.
+    let history: Vec<(u32, u32)> = GRAPH_HISTORY.lock()
+        .map(|h| h.0.iter().copied().collect()).unwrap_or_default();
+    if history.len() < 2 { return; }
+    let left = rect.0 * scale;
+    let right = (rect.0 + rect.2) * scale - 1;
+    let gh = rect.3 * scale;
+    let bottom = rect.1 * scale + gh - 1;
+    let opacity = cfg.opacity as u32;
+    let alpha = cfg.text_alpha as u32;
+    for x in left..=right {
+        blend_px(hi, sw, sh, x, bottom, (255, 255, 255), alpha * 18 / 100, opacity);
+    }
+    let ymax = (history.iter().map(|h| h.0).max().unwrap_or(0) * 11 / 10).max(300) as f32;
+    let px = |i: usize| left as f32 + (right - left) as f32 * i as f32 / 89.0;
+    let py = |v: u32| bottom as f32 - (v as f32 / ymax).min(1.0) * (gh - 2) as f32;
+    let green = (63, 185, 80);
+    for i in 0..history.len() {
+        let (fps, min) = history[i];
+        if fps == 0 { continue; }
+        let x = px(i).round() as i32;
+        if min > 0 && min * 2 < fps {
+            let (y0, y1) = (py(fps).round() as i32, py(min).round() as i32);
+            for y in y0..=y1 {
+                for dx in -1..=0 {
+                    blend_px(hi, sw, sh, x + dx, y, cfg.bad_color, alpha, opacity);
+                }
+            }
+        }
+        if i + 1 < history.len() && history[i + 1].0 > 0 {
+            let (x0, y0) = (px(i), py(fps));
+            let (x1, y1) = (px(i + 1), py(history[i + 1].0));
+            let steps = ((x1 - x0).abs().max((y1 - y0).abs()) * 2.0).ceil() as i32;
+            for t in 0..=steps.max(1) {
+                let f = t as f32 / steps.max(1) as f32;
+                let cx = (x0 + (x1 - x0) * f).round() as i32;
+                let cy = (y0 + (y1 - y0) * f).round() as i32;
+                for dy in -1..=1 {
+                    for dx in -1..=1 {
+                        if dx * dx + dy * dy <= 2 {
+                            blend_px(hi, sw, sh, cx + dx, cy + dy, green, alpha, opacity);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn render_text(hwnd: HWND, text: &str, cfg: &Config, x: i32, y: i32) -> Option<(i32, i32)> {
     const SCALE: i32 = 2; // supersample, then downsample for smoother edges
     let chars = expand_separator(text, cfg);
-    let (width, height, advance, pad_x, pad_y) = measure_text(cfg, &chars);
+    let (text_width, text_height, advance, pad_x, pad_y) = measure_text(cfg, &chars);
+    let (width, height, graph_rect) = panel_size(cfg, text_width, text_height, pad_x, pad_y);
     let sw = width * SCALE;
     let sh = height * SCALE;
     let font = create_font(cfg, SCALE);
@@ -817,6 +913,10 @@ fn render_text(hwnd: HWND, text: &str, cfg: &Config, x: i32, y: i32) -> Option<(
         let b = premul(cfg.color.2, fps_col.2, under_color.2);
         let a = alpha * opacity / 255;
         hi[i] = (a << 24) | (r << 16) | (g << 8) | b;
+    }
+
+    if cfg.show_graph {
+        draw_graph(&mut hi, sw, sh, cfg, graph_rect, SCALE);
     }
 
     // Downsample 2x2 into the layered-window bitmap.
@@ -1141,6 +1241,22 @@ fn update_overlay(hwnd: HWND) {
     let last = LAST_FRAME_QPC.load(Ordering::Relaxed);
     let fresh = last != 0 && now.saturating_sub(last) <= freq * 3 / 2;
     let fps10 = FPS_TENTHS.load(Ordering::Relaxed);
+    let mut graph_version = 0u64;
+    if cfg.show_graph {
+        if let Ok(mut h) = GRAPH_HISTORY.lock() {
+            if h.1 == 0 || now.saturating_sub(h.1) >= freq {
+                h.1 = now;
+                let sample = if fresh && fps10 > 0 {
+                    (fps10, MIN_TENTHS.load(Ordering::Relaxed))
+                } else {
+                    (0, 0)
+                };
+                h.0.push_back(sample);
+                while h.0.len() > 90 { h.0.pop_front(); }
+            }
+            graph_version = h.1;
+        }
+    }
 
     // Smooth lightly and change the displayed value at most every
     // update_interval_ms, so a hovering value does not flicker.
@@ -1192,9 +1308,10 @@ fn update_overlay(hwnd: HWND) {
         return;
     }
 
-    let (w, h, _, _, _) = measure_text(&cfg, &expand_separator(&text, &cfg));
+    let (text_w, text_h, _, pad_x, pad_y) = measure_text(&cfg, &expand_separator(&text, &cfg));
+    let (w, h, _) = panel_size(&cfg, text_w, text_h, pad_x, pad_y);
     let (x, y) = anchored_pos(&cfg, mon, w, h);
-    let render_key = format!("{}|{:?}|{}|{}|{}|{}", text, cfg, x, y, w, h);
+    let render_key = format!("{}|{:?}|{}|{}|{}|{}|{}", text, cfg, x, y, w, h, graph_version);
     let needs_render = LAST_RENDER_KEY.lock().map(|mut k| {
         if *k == render_key { false } else { *k = render_key; true }
     }).unwrap_or(true);
