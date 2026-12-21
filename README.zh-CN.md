@@ -23,7 +23,7 @@
 
 每个前台进程只选一个计数来源，避免 DXGI 与 DxgKrnl 重复计数。present 事件按 swapchain 分组，只数最活跃的那条，所以带独立界面/视频 swapchain 的游戏不会读数偏高。FPS 按最近约 1 秒的 present 时间戳计算。没有新帧超过约 1.5 秒时显示 `-`。
 
-ETW 实时 present 事件在默认 Windows 配置下需要管理员权限，所以由一个小型 Windows 服务读取（同一个 exe 以 `--service` 运行，身份为 LocalSystem），再通过命名管道把 FPS 传给普通权限的悬浮窗。在托盘菜单里点 **Install service** 安装一次即可（弹一次 UAC）；安装时会把 exe 复制到 `Program Files\Bare FPS`，普通用户无法替换服务运行的二进制文件。没装服务时，以管理员身份运行悬浮窗即可，它会自己读 ETW；普通权限且没装服务时 FPS 显示 `-`。
+ETW 实时 present 事件在默认 Windows 配置下需要管理员权限，所以由一个小型 Windows 服务读取（同一个 exe 以 `--service` 运行，身份为 LocalSystem），再通过命名管道把 FPS 传给普通权限的悬浮窗。在托盘菜单里点 **Install service** 安装一次即可（弹一次 UAC）；安装时会把 exe 复制到 `Program Files\Bare FPS`，普通用户无法替换服务运行的二进制文件。没装服务时，悬浮窗会自己以管理员身份重启并直接读 ETW（弹一次 UAC；拒绝则 FPS 显示 `-`）。
 
 ## 配置
 
