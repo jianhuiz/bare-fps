@@ -8,10 +8,10 @@ A minimal Windows FPS overlay in pure Rust + Win32 API.
 - Kestrel-style black rounded panel with white Cascadia Mono text; FPS and CPU/GPU utilization on one line (e.g. `60 / 23% / 67%`, utilization can be turned off)
 - Counts Windows ETW present events; no game injection
 - No PawnIO or any kernel driver
-- No .NET, no network, no service, no autostart
+- No .NET, no network; one exe that is both the overlay and its ETW service
 - Regular system fonts; font/size/weight/color/separator/panel/position/opacity are configurable
 - Made for borderless-window games; with Moonlight desktop capture the overlay streams along with the picture
-- Tray menu, Ctrl+Alt+F show/hide, Ctrl+Alt+Q quit
+- Tray menu (Start at logon and Install service), Ctrl+Alt+F show/hide, Ctrl+Alt+Q quit
 
 ## How it counts
 
@@ -23,7 +23,7 @@ It listens to three kinds of ETW present events:
 
 Each foreground process uses a single counting source to avoid double-counting DXGI and DxgKrnl. Presents are grouped by swapchain and only the busiest chain counts, so games with a separate UI/video swapchain do not read high. FPS is computed from present timestamps over roughly the last second. If no new frame arrives for about 1.5 seconds it shows `-`.
 
-Real-time ETW present events require administrator rights under the default Windows configuration, so the program requests UAC elevation at startup.
+Real-time ETW present events require administrator rights under the default Windows configuration, so a small Windows service (the same exe run with `--service`, as LocalSystem) reads them and passes the FPS to the unelevated overlay over a named pipe. Install it once from the tray menu (**Install service**, one UAC prompt); installing copies the exe to `Program Files\Bare FPS` so a standard user cannot replace the binary the service runs. Without the service the FPS shows `-`.
 
 ## Configuration
 
@@ -61,6 +61,10 @@ offset_y=8                     ; distance from corner, px
 - The overlay sits on the monitor of the foreground window, which suits Sunshine/Moonlight virtual displays
 - With `only_borderless_fullscreen=true`, it only shows while the foreground window fills the monitor
 
+## Starting at logon
+
+Use **Start at logon** in the tray menu. It adds a per-user startup entry, the one listed under **Settings > Apps > Startup**, so you can also switch it there. Installing the service also turns Start at logon on. The overlay starts unelevated and the service is already running, so there is no UAC prompt at logon. Turning the toggle off removes the startup entry; **Remove service** uninstalls the service and turns autostart off. If you move the exe, pick Start at logon again to update the entry path, and reinstall the service to update its installed copy.
+
 ## Building
 
 With Rust stable installed on Windows:
@@ -84,7 +88,8 @@ cargo build --release --target x86_64-pc-windows-gnu
 - Games whose foreground window PID differs from the actual rendering child-process PID may show `-`.
 - Vulkan/OpenGL go through the DxgKrnl fallback; individual games may differ from PresentMon's numbers and need real-world testing.
 - The exe is unsigned; SmartScreen may warn about an unknown publisher.
+- The service pipe answers the FPS for any PID to authenticated local users; it accepts no other commands.
 
 ## Uninstall
 
-Quit from the tray menu and delete the exe and `bare-fps.ini`. No driver, service, or registry leftovers.
+Pick **Remove service** in the tray menu first; it also removes the installed copy and the autostart entry. Then quit from the tray menu and delete the exe and `bare-fps.ini`. No driver or registry leftovers.

@@ -8,10 +8,10 @@
 - Kestrel 风格：黑色圆角面板 + Cascadia Mono 白字，同一行显示 FPS 和 CPU/GPU 利用率（如 `60 / 23% / 67%`，利用率可关）
 - 使用 Windows ETW present 事件计数，不注入游戏
 - 不需要 PawnIO 或任何内核驱动
-- 不需要 .NET，不联网，无服务、无自启动
+- 不需要 .NET，不联网；一个 exe 同时是悬浮窗和它的 ETW 服务
 - 正常系统字体，字体/字号/字重/颜色/分隔符/面板/位置/透明度可配置
 - 适合无边框窗口游戏；Moonlight 桌面捕获时可随画面一起串流
-- 托盘菜单、Ctrl+Alt+F 显示/隐藏、Ctrl+Alt+Q 退出
+- 托盘菜单（Start at logon 和 Install service）、Ctrl+Alt+F 显示/隐藏、Ctrl+Alt+Q 退出
 
 ## 计数方式
 
@@ -23,7 +23,7 @@
 
 每个前台进程只选一个计数来源，避免 DXGI 与 DxgKrnl 重复计数。present 事件按 swapchain 分组，只数最活跃的那条，所以带独立界面/视频 swapchain 的游戏不会读数偏高。FPS 按最近约 1 秒的 present 时间戳计算。没有新帧超过约 1.5 秒时显示 `-`。
 
-ETW 实时 present 事件在默认 Windows 配置下需要管理员权限，所以程序启动时会请求 UAC 提权。
+ETW 实时 present 事件在默认 Windows 配置下需要管理员权限，所以由一个小型 Windows 服务读取（同一个 exe 以 `--service` 运行，身份为 LocalSystem），再通过命名管道把 FPS 传给普通权限的悬浮窗。在托盘菜单里点 **Install service** 安装一次即可（弹一次 UAC）；安装时会把 exe 复制到 `Program Files\Bare FPS`，普通用户无法替换服务运行的二进制文件。没装服务时 FPS 显示 `-`。
 
 ## 配置
 
@@ -61,6 +61,10 @@ offset_y=8                     ; 距屏幕角的距离，像素
 - 悬浮窗 放在前台窗口所在显示器上，适合 Sunshine/Moonlight 虚拟屏
 - `only_borderless_fullscreen=true` 时，只在前台窗口铺满显示器时显示
 
+## 开机自启动
+
+用托盘菜单里的 **Start at logon**。它会添加当前用户的启动项，就是**设置 > 应用 > 启动**里列出的那一项，在那里也能开关。安装服务时会自动打开 Start at logon。悬浮窗以普通权限启动，服务已经在运行，所以登录时不弹 UAC。关掉开关即删除启动项；**Remove service** 会卸载服务并关掉自启动。移动 exe 后再点一次 Start at logon 即可更新启动项路径，重新安装服务可更新其安装副本。
+
 ## 构建
 
 在 Windows 上安装 Rust stable 后：
@@ -84,7 +88,8 @@ cargo build --release --target x86_64-pc-windows-gnu
 - 前台窗口 PID 与实际渲染子进程 PID 不一致的游戏可能显示 `-`。
 - Vulkan/OpenGL 走 DxgKrnl fallback，个别游戏可能与 PresentMon 口径不同，需要实测。
 - exe 未签名，SmartScreen 可能提示未知发布者。
+- 服务的管道会向已登录的本地用户返回任意 PID 的 FPS，不接受其他命令。
 
 ## 卸载
 
-托盘菜单退出后删除 exe 和 `bare-fps.ini` 即可。没有驱动、服务或注册表残留。
+先在托盘菜单里点 **Remove service**，它会同时删除安装副本和启动项。再从托盘菜单退出，删除 exe 和 `bare-fps.ini` 即可。没有驱动或注册表残留。
