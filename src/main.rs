@@ -87,12 +87,12 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
     DispatchMessageW, GetCursorPos, GetForegroundWindow, GetMessageW, GetSystemMetrics,
-    GetWindowRect, GetWindowThreadProcessId, KillTimer, LoadIconW, MessageBoxW, PostQuitMessage,
+    GetWindow, GetWindowRect, GetWindowThreadProcessId, KillTimer, LoadIconW, MessageBoxW, PostQuitMessage,
     RegisterClassW, RegisterWindowMessageW, SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow,
     TrackPopupMenu,
-    TranslateMessage, UpdateLayeredWindow, CS_HREDRAW, CS_VREDRAW, HMENU, HWND_TOPMOST,
+    TranslateMessage, UpdateLayeredWindow, CS_HREDRAW, CS_VREDRAW, GW_HWNDPREV, HMENU, HWND_TOPMOST,
     MB_ICONERROR, MB_OK, MF_SEPARATOR, MF_STRING, MSG, SM_CXSCREEN, SM_CYSCREEN,
-    MF_CHECKED, SWP_NOACTIVATE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNORMAL, TPM_BOTTOMALIGN,
+    MF_CHECKED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOREDRAW, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNORMAL, TPM_BOTTOMALIGN,
     TPM_LEFTALIGN, TPM_RIGHTBUTTON, ULW_ALPHA, WINDOW_EX_STYLE, WM_COMMAND, WM_DESTROY, WM_HOTKEY,
     WM_LBUTTONDBLCLK, WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE,
@@ -296,6 +296,7 @@ static VISIBLE: AtomicBool = AtomicBool::new(true);
 static LAST_RENDER_KEY: Mutex<String> = Mutex::new(String::new());
 static LAST_RECT: Mutex<(i32, i32, i32, i32)> = Mutex::new((i32::MIN, i32::MIN, 0, 0));
 static WINDOW_SHOWN: AtomicBool = AtomicBool::new(false);
+static LAST_TOPMOST_QPC: AtomicU64 = AtomicU64::new(0);
 // (fps tenths, min tenths) sampled once a second, last 90 s, Steam-style.
 static GRAPH_HISTORY: Mutex<(std::collections::VecDeque<(u32, u32)>, u64)> =
     Mutex::new((std::collections::VecDeque::new(), 0));
@@ -1330,6 +1331,20 @@ fn update_overlay(hwnd: HWND) {
             let _ = SetWindowPos(hwnd, HWND_TOPMOST, x, y, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
         }
         if let Ok(mut r) = LAST_RECT.lock() { *r = (x, y, w, h); }
+        LAST_TOPMOST_QPC.store(now, Ordering::Relaxed);
+    } else if now.saturating_sub(LAST_TOPMOST_QPC.load(Ordering::Relaxed)) >= freq / 2 {
+        // Re-assert topmost (at most twice a second, and only when some
+        // window is actually above us): a borderless game can make itself
+        // topmost when it regains the foreground (Cyberpunk 2077 does),
+        // burying the overlay with nothing else to bring it back. No
+        // SWP_SHOWWINDOW, so no flicker.
+        unsafe {
+            if GetWindow(hwnd, GW_HWNDPREV).is_ok() {
+                let _ = SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOREDRAW);
+            }
+        }
+        LAST_TOPMOST_QPC.store(now, Ordering::Relaxed);
     }
 }
 
