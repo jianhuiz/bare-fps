@@ -4,10 +4,11 @@
 
 A minimal Windows FPS overlay in pure Rust + Win32 API.
 
-<img src="assets/screenshot.png" alt="bare-fps overlay, default" width="160" height="99"> <img src="assets/screenshot-graph.png" alt="bare-fps overlay with graph and GPU/CPU/VRAM" width="383" height="99">
+<img src="assets/screenshot.png" alt="bare-fps overlay, default" width="160" height="99"> <img src="assets/screenshot-graph.png" alt="bare-fps overlay with graph, GPU/CPU/VRAM, temperatures and throttle reason" width="575" height="99">
 
 - Black rounded panel with white Cascadia Mono text; FPS, min FPS and GPU/CPU utilization on one line (e.g. `60 ↓45 / 55% / 9%`, each can be turned off)
 - Min FPS is the slowest frame of the last second (on by default); VRAM usage can also be shown on the same line, and the FPS number turns yellow/red below configurable thresholds
+- Optional GPU core/hotspot/memory temperatures and throttle reason (`show_gpu_temp` etc., all off by default), read through the GPU driver's own library (NVAPI/NVML, AMD ADL, Intel IGCL); no extra driver or dependency
 - FPS graph as tall as the text, below it or beside it on one line (`graph_layout`): last 90 seconds, one point per second, red tick when the min falls below half the FPS (`show_graph`)
 - Counts Windows ETW present events; no game injection
 - No PawnIO or any kernel driver
@@ -44,8 +45,12 @@ On first run it creates `bare-fps.ini` next to the exe. After editing, pick **Re
 [overlay]
 show_gpu=false                  ; show GPU utilization after the FPS
 show_cpu=false                  ; show CPU utilization after the GPU
-show_min=true                  ; show min FPS (slowest frame of the last second) after the FPS, e.g. 60 ↓45
-show_vram=false                ; show dedicated VRAM usage in GB after the FPS
+show_min=true                 ; show min FPS (slowest frame of the last second) after the FPS, e.g. 60 ↓45
+show_vram=false                ; show VRAM usage in GB after the FPS (shared memory on integrated GPUs)
+show_gpu_temp=false            ; show GPU core temperature in °C after the GPU utilization
+show_hotspot_temp=false        ; show GPU hotspot temperature in °C (not on Intel or RTX 50)
+show_memory_temp=false         ; show GPU memory (VRAM junction) temperature in °C
+show_throttle=false            ; show throttle reason when limited (Thrm/Pwr/Hw/VRel), nothing when not
 show_graph=false                ; show the FPS graph (last 90 s, one point per second), as tall as the text
 graph_layout=below             ; below = second line under the text, right = same line after the text
 graph_width=180                ; graph width in px when graph_layout=right
@@ -53,6 +58,7 @@ fps_warn=50                    ; FPS below this turns warn_color (0 = off)
 fps_bad=30                     ; FPS below this turns bad_color (0 = off)
 warn_color=#FFD60A             ; FPS color below fps_warn
 bad_color=#FF453A              ; FPS color below fps_bad
+throttle_color=                ; throttle label color (empty = warn_color)
 separator=/                    ; between values, e.g. / or | or · (empty = just a space)
 show_dash=true                 ; show "-" when no frames presented (false = hide)
 only_borderless_fullscreen=false ; only show over borderless-fullscreen windows
@@ -80,6 +86,9 @@ offset_y=8                     ; distance from corner, px
 - `update_interval_ms`: how often the displayed number may change, default 250, to avoid flicker at threshold values
 - The overlay sits on the monitor of the foreground window, which suits Sunshine/Moonlight virtual displays
 - With `only_borderless_fullscreen=true`, it only shows while the foreground window fills the monitor
+- Temperatures and throttle reason appear after GPU utilization, before CPU (e.g. `60 ↓45 / 6.2G / 55% / 62° ↑71° 84° / Thrm / 9%` (↑ marks the hotspot)); a reading the GPU or driver does not expose shows `--°`
+- `show_throttle` shows a short reason only while a limit is active (`Thrm` thermal, `Pwr` power, `Hw` hardware/current, `VRel` voltage/reliability) and nothing when unconstrained or idle
+- Vendor coverage: NVIDIA core/hotspot/memory/throttle (RTX 50 has no hotspot through NVAPI); AMD via ADL PMLog on Vega and newer (older cards show `--°`); Intel core/memory/throttle, no hotspot exists. With several GPUs the first one that reports a temperature is used (NVIDIA, then AMD, then Intel)
 
 ## Starting at logon
 
@@ -109,6 +118,7 @@ cargo build --release --target x86_64-pc-windows-gnu
 - Vulkan/OpenGL go through the DxgKrnl fallback; individual games may differ from PresentMon's numbers and need real-world testing.
 - The exe is unsigned; SmartScreen may warn about an unknown publisher.
 - The service pipe answers the FPS for any PID to authenticated local users; it accepts no other commands.
+- GPU temperatures come from the first GPU that reports one; on multi-GPU systems that may not be the GPU rendering the game.
 
 ## Uninstall
 

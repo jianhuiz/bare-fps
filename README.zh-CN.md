@@ -4,10 +4,11 @@
 
 一个极简的 Windows FPS 悬浮窗，纯 Rust + Win32 API。
 
-<img src="assets/screenshot.png" alt="bare-fps 悬浮窗，默认显示" width="160" height="99"> <img src="assets/screenshot-graph.png" alt="bare-fps 悬浮窗，折线图与 GPU/CPU/显存" width="383" height="99">
+<img src="assets/screenshot.png" alt="bare-fps 悬浮窗，默认显示" width="160" height="99"> <img src="assets/screenshot-graph.png" alt="bare-fps 悬浮窗，折线图、GPU/CPU/显存、温度与降频原因" width="575" height="99">
 
 - 黑色圆角面板 + Cascadia Mono 白字，同一行显示 FPS、最低 FPS 和 GPU/CPU 利用率（如 `60 ↓45 / 55% / 9%`，均可关）
 - 最低 FPS 是最近一秒最慢单帧（默认显示）；同一行还可显示显存占用，FPS 数字低于可配置阈值时变黄/变红
+- 可选显示 GPU 核心/热点/显存温度和降频原因（`show_gpu_temp` 等，默认全关），通过显卡驱动自带的库读取（NVAPI/NVML、AMD ADL、Intel IGCL），不需要额外驱动或依赖
 - FPS 折线图与文字等高，可在文字下方（两行）或右侧（一行，`graph_layout`）：最近 90 秒、每秒一个点，最低值低于 FPS 一半时标红（`show_graph`）
 - 使用 Windows ETW present 事件计数，不注入游戏
 - 不需要 PawnIO 或任何内核驱动
@@ -45,7 +46,11 @@ ETW 实时 present 事件在默认 Windows 配置下需要管理员权限，所�
 show_gpu=false                  ; 在 FPS 后显示 GPU 利用率
 show_cpu=false                  ; 在 GPU 后显示 CPU 利用率
 show_min=true                  ; 在 FPS 后显示最低 FPS（最近一秒最慢单帧），如 60 ↓45
-show_vram=false                ; 在 FPS 后显示专用显存占用（GB）
+show_vram=false                ; 在 FPS 后显示显存占用（GB，核显显示共享内存占用）
+show_gpu_temp=false            ; 在 GPU 利用率后显示 GPU 核心温度（°C）
+show_hotspot_temp=false        ; 显示 GPU 热点温度（°C，Intel 和 RTX 50 没有）
+show_memory_temp=false         ; 显示 GPU 显存（结温）温度（°C）
+show_throttle=false            ; 被限制时显示降频原因（Thrm/Pwr/Hw/VRel），没被限制时不显示
 show_graph=false                ; 显示 FPS 折线图（最近 90 秒，每秒一个点），与文字等高
 graph_layout=below             ; below = 文字下方第二行，right = 文字右侧同一行
 graph_width=180                ; graph_layout=right 时折线图宽度，像素
@@ -53,6 +58,7 @@ fps_warn=50                    ; FPS 低于此值变 warn_color（0 = 关闭）
 fps_bad=30                     ; FPS 低于此值变 bad_color（0 = 关闭）
 warn_color=#FFD60A             ; 低于 fps_warn 时的 FPS 颜色
 bad_color=#FF453A              ; 低于 fps_bad 时的 FPS 颜色
+throttle_color=                ; 降频原因的颜色（留空 = warn_color）
 separator=/                    ; 数值之间的分隔符，如 /、|、·（留空 = 只有一个空格）
 show_dash=true                 ; 没有新帧时显示 "-"（false = 隐藏）
 only_borderless_fullscreen=false ; 只在无边框全屏窗口上显示
@@ -80,6 +86,9 @@ offset_y=8                     ; 距屏幕角的距离，像素
 - `update_interval_ms`: 显示数字最快多久变一次，默认 250，避免临界值闪烁
 - 悬浮窗 放在前台窗口所在显示器上，适合 Sunshine/Moonlight 虚拟屏
 - `only_borderless_fullscreen=true` 时，只在前台窗口铺满显示器时显示
+- 温度和降频原因显示在 GPU 利用率之后、CPU 之前（如 `60 ↓45 / 6.2G / 55% / 62° ↑71° 84° / Thrm / 9%`（↑ 表示热点））；显卡或驱动不提供的读数显示 `--°`
+- `show_throttle` 只在被限制时显示简短原因（`Thrm` 温度、`Pwr` 功耗、`Hw` 硬件/电流、`VRel` 电压/可靠性），没被限制或空闲时什么都不显示
+- 各家覆盖：NVIDIA 核心/热点/显存/降频原因（RTX 50 通过 NVAPI 拿不到热点）；AMD 用 ADL PMLog，需要 Vega 或更新（老卡显示 `--°`）；Intel 核心/显存/降频原因，没有热点温度。多显卡时用第一个能报温度的（顺序 NVIDIA、AMD、Intel）
 
 ## 开机自启动
 
@@ -109,6 +118,7 @@ cargo build --release --target x86_64-pc-windows-gnu
 - Vulkan/OpenGL 走 DxgKrnl fallback，个别游戏可能与 PresentMon 口径不同，需要实测。
 - exe 未签名，SmartScreen 可能提示未知发布者。
 - 服务的管道会向已登录的本地用户返回任意 PID 的 FPS，不接受其他命令。
+- GPU 温度取第一个能报温度的显卡；多显卡系统上可能不是正在渲染游戏的那张。
 
 ## 卸载
 
