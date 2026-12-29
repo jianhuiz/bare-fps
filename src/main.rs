@@ -43,7 +43,7 @@ use windows::Win32::Storage::FileSystem::{
     CreateFileW, ReadFile, WriteFile, FILE_ATTRIBUTE_NORMAL, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
     FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
 };
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
 use windows::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, WaitNamedPipeW, PIPE_READMODE_BYTE,
     PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
@@ -145,6 +145,10 @@ struct Config {
     show_gpu: bool,
     show_min: bool,
     show_vram: bool,
+    show_gpu_temp: bool,
+    show_hotspot_temp: bool,
+    show_memory_temp: bool,
+    show_throttle: bool,
     show_graph: bool,
     graph_layout: String,
     graph_width: i32,
@@ -152,6 +156,7 @@ struct Config {
     fps_bad: u32,
     warn_color: (u8, u8, u8),
     bad_color: (u8, u8, u8),
+    throttle_color: Option<(u8, u8, u8)>,
     separator: String,
 }
 
@@ -179,6 +184,10 @@ impl Default for Config {
             show_gpu: false,
             show_min: true,
             show_vram: false,
+            show_gpu_temp: false,
+            show_hotspot_temp: false,
+            show_memory_temp: false,
+            show_throttle: false,
             show_graph: false,
             graph_layout: "below".to_string(),
             graph_width: 180,
@@ -186,8 +195,15 @@ impl Default for Config {
             fps_bad: 30,
             warn_color: (255, 214, 10),
             bad_color: (255, 69, 58),
+            throttle_color: None,
             separator: "/".to_string(),
         }
+    }
+}
+
+impl Config {
+    fn wants_sensors(&self) -> bool {
+        self.show_gpu_temp || self.show_hotspot_temp || self.show_memory_temp || self.show_throttle
     }
 }
 
@@ -261,6 +277,10 @@ fn load_config() -> Config {
             "show_gpu" => if let Some(v) = parse_bool(value) { cfg.show_gpu = v; },
             "show_min" => if let Some(v) = parse_bool(value) { cfg.show_min = v; },
             "show_vram" => if let Some(v) = parse_bool(value) { cfg.show_vram = v; },
+            "show_gpu_temp" => if let Some(v) = parse_bool(value) { cfg.show_gpu_temp = v; },
+            "show_hotspot_temp" => if let Some(v) = parse_bool(value) { cfg.show_hotspot_temp = v; },
+            "show_memory_temp" => if let Some(v) = parse_bool(value) { cfg.show_memory_temp = v; },
+            "show_throttle" => if let Some(v) = parse_bool(value) { cfg.show_throttle = v; },
             "show_graph" => if let Some(v) = parse_bool(value) { cfg.show_graph = v; },
             "graph_layout" => cfg.graph_layout = value.to_ascii_lowercase(),
             "graph_width" => if let Ok(v) = value.parse() { cfg.graph_width = v; },
@@ -268,6 +288,7 @@ fn load_config() -> Config {
             "fps_bad" => if let Ok(v) = value.parse() { cfg.fps_bad = v; },
             "warn_color" => if let Some(v) = parse_color(value) { cfg.warn_color = v; },
             "bad_color" => if let Some(v) = parse_color(value) { cfg.bad_color = v; },
+            "throttle_color" => cfg.throttle_color = parse_color(value),
             "separator" => cfg.separator = value.to_string(),
             _ => {}
         }
@@ -723,16 +744,20 @@ fn expand_separator(text: &str, cfg: &Config) -> Vec<(char, u8)> {
     // U+E001 marks where the configured separator goes (kind 1, drawn
     // dimmer); U+E002..U+E003 wrap the FPS digits (kind 2, colored by
     // the fps_warn/fps_bad thresholds); U+E004..U+E005 wrap the min FPS
-    // bracket (kind 3, drawn dimmer). Everything else is kind 0.
+    // bracket (kind 3, drawn dimmer); U+E006..U+E007 wrap the throttle
+    // label (kind 4, throttle_color). Everything else is kind 0.
     let mut out = Vec::new();
     let mut in_fps = false;
     let mut in_low = false;
+    let mut in_throttle = false;
     for ch in text.chars() {
         match ch {
             '\u{E002}' => in_fps = true,
             '\u{E003}' => in_fps = false,
             '\u{E004}' => in_low = true,
             '\u{E005}' => in_low = false,
+            '\u{E006}' => in_throttle = true,
+            '\u{E007}' => in_throttle = false,
             '\u{E001}' => {
                 if cfg.separator.is_empty() {
                     // " <sep> " collapses to a single space.
@@ -741,7 +766,7 @@ fn expand_separator(text: &str, cfg: &Config) -> Vec<(char, u8)> {
                     out.extend(cfg.separator.chars().map(|c| (c, 1)));
                 }
             }
-            _ => out.push((ch, if in_fps { 2 } else if in_low { 3 } else { 0 })),
+            _ => out.push((ch, if in_fps { 2 } else if in_low { 3 } else if in_throttle { 4 } else { 0 })),
         }
     }
     out
@@ -860,9 +885,10 @@ fn render_text(hwnd: HWND, text: &str, cfg: &Config, x: i32, y: i32) -> Option<(
     let sep_mask = Dib::new(sw, sh)?;
     let fps_mask = Dib::new(sw, sh)?;
     let low_mask = Dib::new(sw, sh)?;
+    let throttle_mask = Dib::new(sw, sh)?;
 
     unsafe {
-        for (mask, kind) in [(&fill_mask, 0u8), (&sep_mask, 1), (&fps_mask, 2), (&low_mask, 3)] {
+        for (mask, kind) in [(&fill_mask, 0u8), (&sep_mask, 1), (&fps_mask, 2), (&low_mask, 3), (&throttle_mask, 4)] {
             let old = SelectObject(mask.dc, font);
             let _ = SetBkMode(mask.dc, TRANSPARENT);
             let _ = SetTextColor(mask.dc, COLORREF(0x00ffffff));
@@ -877,6 +903,8 @@ fn render_text(hwnd: HWND, text: &str, cfg: &Config, x: i32, y: i32) -> Option<(
     let fps_alpha = mask_alpha(&fps_mask);
     let low_alpha = mask_alpha(&low_mask);
     let fps_col = fps_color(text, cfg);
+    let throttle_alpha = mask_alpha(&throttle_mask);
+    let throttle_col = cfg.throttle_color.unwrap_or(cfg.warn_color);
 
     // Composite at supersampled resolution with proper alpha-over blending.
     let mut hi = vec![0u32; (sw * sh) as usize];
@@ -886,7 +914,8 @@ fn render_text(hwnd: HWND, text: &str, cfg: &Config, x: i32, y: i32) -> Option<(
         let sep_a = sep_alpha[i] * 45 / 100 * cfg.text_alpha as u32 / 255;
         let fps_a = fps_alpha[i] * cfg.text_alpha as u32 / 255;
         let low_a = low_alpha[i] * 75 / 100 * cfg.text_alpha as u32 / 255;
-        let fa = (fill_a + sep_a + fps_a + low_a).min(255);
+        let throttle_a = throttle_alpha[i] * cfg.text_alpha as u32 / 255;
+        let fa = (fill_a + sep_a + fps_a + low_a + throttle_a).min(255);
         // Rounded black panel under the bare number.
         let panel_a = {
             let px = (i as i32 % sw) as f32 + 0.5;
@@ -905,13 +934,14 @@ fn render_text(hwnd: HWND, text: &str, cfg: &Config, x: i32, y: i32) -> Option<(
         if alpha == 0 { continue; }
         let under_weight = under_a * (255 - fa) / 255;
         let under_color = cfg.panel_color;
-        let premul = |fill: u8, fps_fill: u8, under: u8| -> u32 {
-            ((fill as u32 * (fill_a + sep_a + low_a) + fps_fill as u32 * fps_a) / 255
+        let premul = |fill: u8, fps_fill: u8, throttle_fill: u8, under: u8| -> u32 {
+            ((fill as u32 * (fill_a + sep_a + low_a) + fps_fill as u32 * fps_a
+                + throttle_fill as u32 * throttle_a) / 255
                 + under as u32 * under_weight / 255) * opacity / 255
         };
-        let r = premul(cfg.color.0, fps_col.0, under_color.0);
-        let g = premul(cfg.color.1, fps_col.1, under_color.1);
-        let b = premul(cfg.color.2, fps_col.2, under_color.2);
+        let r = premul(cfg.color.0, fps_col.0, throttle_col.0, under_color.0);
+        let g = premul(cfg.color.1, fps_col.1, throttle_col.1, under_color.1);
+        let b = premul(cfg.color.2, fps_col.2, throttle_col.2, under_color.2);
         let a = alpha * opacity / 255;
         hi[i] = (a << 24) | (r << 16) | (g << 8) | b;
     }
@@ -1012,7 +1042,10 @@ struct Metrics {
     gpu: Option<u32>,
     vram_query: isize,
     vram_counter: isize,
+    vram_shared_counter: isize,
     vram_gb: Option<f64>,
+    sensors: SensorBackend,
+    sensor_reading: SensorReading,
 }
 
 static METRICS: Mutex<Metrics> = Mutex::new(Metrics {
@@ -1026,7 +1059,10 @@ static METRICS: Mutex<Metrics> = Mutex::new(Metrics {
     gpu: None,
     vram_query: 0,
     vram_counter: 0,
+    vram_shared_counter: 0,
     vram_gb: None,
+    sensors: SensorBackend::Untried,
+    sensor_reading: SensorReading { core: None, hotspot: None, memory: None, throttle: None },
 });
 
 fn filetime_u64(ft: &FILETIME) -> u64 {
@@ -1136,49 +1172,899 @@ fn sample_vram(m: &mut Metrics) {
             if PdhAddEnglishCounterW(query, PCWSTR(path.as_ptr()), 0, &mut counter) != 0 {
                 return;
             }
+            // Integrated GPUs have no dedicated memory; their usage is
+            // all shared system memory, used as a fallback below.
+            let mut shared: isize = 0;
+            let path = wide(r"\GPU Adapter Memory(*)\Shared Usage");
+            let _ = PdhAddEnglishCounterW(query, PCWSTR(path.as_ptr()), 0, &mut shared);
             m.vram_query = query;
             m.vram_counter = counter;
+            m.vram_shared_counter = shared;
         }
         if PdhCollectQueryData(m.vram_query) != 0 {
             return;
         }
-        let mut buf_size: u32 = 0;
-        let mut item_count: u32 = 0;
-        let _ = PdhGetFormattedCounterArrayW(
-            m.vram_counter,
-            PDH_FMT_DOUBLE,
-            &mut buf_size,
-            &mut item_count,
-            None,
-        );
-        if buf_size == 0 || item_count == 0 {
-            return;
-        }
-        let mut buf = vec![0u8; buf_size as usize];
-        let items = buf.as_mut_ptr() as *mut PDH_FMT_COUNTERVALUE_ITEM_W;
-        if PdhGetFormattedCounterArrayW(
-            m.vram_counter,
-            PDH_FMT_DOUBLE,
-            &mut buf_size,
-            &mut item_count,
-            Some(items),
-        ) != 0
-        {
-            return;
-        }
         // One instance per adapter; the busiest adapter is the game GPU.
-        let mut max_bytes = 0.0f64;
-        for i in 0..item_count as usize {
-            let item = &*items.add(i);
-            if item.FmtValue.CStatus == 0 {
-                max_bytes = max_bytes.max(item.FmtValue.Anonymous.doubleValue);
+        let max_of = |counter: isize| -> f64 {
+            if counter == 0 {
+                return 0.0;
             }
-        }
-        if max_bytes > 0.0 {
-            m.vram_gb = Some(max_bytes / 1_073_741_824.0);
+            let mut buf_size: u32 = 0;
+            let mut item_count: u32 = 0;
+            let _ = PdhGetFormattedCounterArrayW(
+                counter,
+                PDH_FMT_DOUBLE,
+                &mut buf_size,
+                &mut item_count,
+                None,
+            );
+            if buf_size == 0 || item_count == 0 {
+                return 0.0;
+            }
+            let mut buf = vec![0u8; buf_size as usize];
+            let items = buf.as_mut_ptr() as *mut PDH_FMT_COUNTERVALUE_ITEM_W;
+            if PdhGetFormattedCounterArrayW(
+                counter,
+                PDH_FMT_DOUBLE,
+                &mut buf_size,
+                &mut item_count,
+                Some(items),
+            ) != 0
+            {
+                return 0.0;
+            }
+            let mut max_bytes = 0.0f64;
+            for i in 0..item_count as usize {
+                let item = &*items.add(i);
+                if item.FmtValue.CStatus == 0 {
+                    max_bytes = max_bytes.max(item.FmtValue.Anonymous.doubleValue);
+                }
+            }
+            max_bytes
+        };
+        let dedicated = max_of(m.vram_counter);
+        // No dedicated memory anywhere means an integrated GPU: show
+        // its shared-memory usage instead of "--.-G" forever.
+        let bytes = if dedicated > 0.0 { dedicated } else { max_of(m.vram_shared_counter) };
+        if bytes > 0.0 {
+            m.vram_gb = Some(bytes / 1_073_741_824.0);
         }
     }
 }
+
+
+// ---- GPU temperature / throttle sensors (sampled once a second) ----
+//
+// One vendor backend is picked on first use (NVIDIA, then AMD, then
+// Intel): the first whose driver library loads and returns a real
+// temperature. Everything is loaded at runtime from the DLLs the GPU
+// driver already ships, so there is no extra dependency and a missing
+// driver just leaves the values as "--". Struct layouts and sensor
+// indices follow LibreHardwareMonitor's interop code (NvApi.cs,
+// AtiAdlxx.cs, IntelGcl.cs) and, for Intel, Intel's igcl_api.h.
+
+#[derive(Clone, Copy, Default)]
+struct SensorReading {
+    core: Option<i32>,
+    hotspot: Option<i32>,
+    memory: Option<i32>,
+    // None = not available on this vendor/driver, Some(None) = no limit
+    // active (nothing shown), Some(Some(label)) = throttling for that
+    // reason, GPU-Z PerfCap style.
+    throttle: Option<Option<&'static str>>,
+}
+
+impl SensorReading {
+    fn has_temperature(&self) -> bool {
+        self.core.is_some() || self.hotspot.is_some() || self.memory.is_some()
+    }
+}
+
+fn sane_temp(v: f64) -> Option<i32> {
+    if v.is_finite() && (1.0..=150.0).contains(&v) {
+        Some(v.round() as i32)
+    } else {
+        None
+    }
+}
+
+unsafe fn load_dll(name: &str) -> Option<windows::Win32::Foundation::HMODULE> {
+    let w = wide(name);
+    unsafe { LoadLibraryW(PCWSTR(w.as_ptr())) }.ok()
+}
+
+unsafe fn proc<T>(dll: windows::Win32::Foundation::HMODULE, name: &str) -> Option<T> {
+    let c = std::ffi::CString::new(name).ok()?;
+    let f = unsafe { GetProcAddress(dll, windows::core::PCSTR(c.as_ptr() as *const u8)) }?;
+    Some(unsafe { std::mem::transmute_copy(&f) })
+}
+
+// -- NVIDIA: NVAPI for temperatures, NVML for throttle reasons --
+
+type NvQueryInterface = unsafe extern "C" fn(u32) -> *mut c_void;
+type NvInitialize = unsafe extern "C" fn() -> i32;
+type NvEnumGpus = unsafe extern "C" fn(*mut usize, *mut i32) -> i32;
+type NvGetFullName = unsafe extern "C" fn(usize, *mut i8) -> i32;
+type NvGetThermalSettings = unsafe extern "C" fn(usize, i32, *mut NvThermalSettings) -> i32;
+type NvGetThermalSensors = unsafe extern "C" fn(usize, *mut NvThermalSensors) -> i32;
+type NvmlInit = unsafe extern "C" fn() -> i32;
+type NvmlDeviceByIndex = unsafe extern "C" fn(u32, *mut usize) -> i32;
+type NvmlClocksEventReasons = unsafe extern "C" fn(usize, *mut u64) -> i32;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct NvSensor {
+    controller: i32,
+    default_min: u32,
+    default_max: u32,
+    current: u32,
+    target: i32,
+}
+
+#[repr(C)]
+struct NvThermalSettings {
+    version: u32,
+    count: u32,
+    sensor: [NvSensor; 3],
+}
+
+#[repr(C)]
+struct NvThermalSensors {
+    version: u32,
+    mask: u32,
+    reserved: [i32; 8],
+    temperatures: [i32; 32],
+}
+
+struct NvidiaSensors {
+    gpu: usize,
+    get_settings: NvGetThermalSettings,
+    get_sensors: Option<NvGetThermalSensors>,
+    sensors_mask: u32,
+    blackwell: bool,
+    rtx40: bool,
+    nvml_device: usize,
+    nvml_reasons: Option<NvmlClocksEventReasons>,
+}
+
+impl NvidiaSensors {
+    fn init() -> Option<Self> {
+        unsafe {
+            let dll = load_dll("nvapi64.dll")?;
+            let query: NvQueryInterface = proc(dll, "nvapi_QueryInterface")?;
+            let get = |id: u32| -> Option<*mut c_void> {
+                let p = query(id);
+                if p.is_null() { None } else { Some(p) }
+            };
+            let initialize: NvInitialize = std::mem::transmute(get(0x0150E828)?);
+            if initialize() != 0 {
+                return None;
+            }
+            let enum_gpus: NvEnumGpus = std::mem::transmute(get(0xE5AC921F)?);
+            let get_settings: NvGetThermalSettings = std::mem::transmute(get(0xE3640A56)?);
+            let get_sensors: Option<NvGetThermalSensors> =
+                get(0x65FE3AAD).map(|p| std::mem::transmute(p));
+            let mut gpus = [0usize; 64];
+            let mut count = 0i32;
+            if enum_gpus(gpus.as_mut_ptr(), &mut count) != 0 || count <= 0 || gpus[0] == 0 {
+                return None;
+            }
+            let gpu = gpus[0];
+            let mut name = String::new();
+            if let Some(p) = get(0xCEEE8E9F) {
+                let get_name: NvGetFullName = std::mem::transmute(p);
+                let mut buf = [0i8; 64];
+                if get_name(gpu, buf.as_mut_ptr()) == 0 {
+                    let bytes: Vec<u8> = buf.iter().take_while(|&&c| c != 0).map(|&c| c as u8).collect();
+                    name = String::from_utf8_lossy(&bytes).into_owned();
+                }
+            }
+            // Same generation split as LibreHardwareMonitor: Blackwell
+            // exposes no hotspot through this call and its memory
+            // junction sits at a different index.
+            let lower = name.to_ascii_lowercase();
+            let blackwell = lower.contains("rtx 50") || lower.contains("blackwell");
+            let rtx40 = lower.contains("rtx 40");
+            // Probe the widest sensor mask the driver accepts, one bit
+            // at a time, exactly like LibreHardwareMonitor does.
+            let mut mask = 0u32;
+            if let Some(f) = get_sensors {
+                for bit in 0..32u32 {
+                    let mut s: NvThermalSensors = zeroed();
+                    s.version = size_of::<NvThermalSensors>() as u32 | (2 << 16);
+                    s.mask = 1u32 << bit;
+                    if f(gpu, &mut s) == 0 {
+                        mask = (1u32 << bit) | ((1u32 << bit) - 1);
+                    } else {
+                        break;
+                    }
+                }
+            }
+            // NVML for the throttle reason; optional, temperatures
+            // still work without it.
+            let mut nvml_device = 0usize;
+            let mut nvml_reasons = None;
+            let nvml_dll = load_dll("nvml.dll").or_else(|| {
+                let pf = std::env::var("ProgramFiles").ok()?;
+                load_dll(&format!(r"{pf}\NVIDIA Corporation\NVSMI\nvml.dll"))
+            });
+            if let Some(dll) = nvml_dll {
+                if let (Some(init), Some(by_index), Some(reasons)) = (
+                    proc::<NvmlInit>(dll, "nvmlInit_v2"),
+                    proc::<NvmlDeviceByIndex>(dll, "nvmlDeviceGetHandleByIndex_v2"),
+                    proc::<NvmlClocksEventReasons>(dll, "nvmlDeviceGetCurrentClocksEventReasons"),
+                ) {
+                    if init() == 0 && by_index(0, &mut nvml_device) == 0 && nvml_device != 0 {
+                        nvml_reasons = Some(reasons);
+                    }
+                }
+            }
+            let me = Self {
+                gpu,
+                get_settings,
+                get_sensors,
+                sensors_mask: mask,
+                blackwell,
+                rtx40,
+                nvml_device,
+                nvml_reasons,
+            };
+            if me.read().has_temperature() { Some(me) } else { None }
+        }
+    }
+
+    fn read(&self) -> SensorReading {
+        let mut out = SensorReading::default();
+        unsafe {
+            let mut settings: NvThermalSettings = zeroed();
+            settings.version = size_of::<NvThermalSettings>() as u32 | (2 << 16);
+            settings.count = 3;
+            // 15 = all thermal targets.
+            if (self.get_settings)(self.gpu, 15, &mut settings) == 0 && settings.count > 0 {
+                let n = (settings.count as usize).min(3);
+                // Prefer the sensor targeting the GPU itself (1).
+                let pick = (0..n).find(|&i| settings.sensor[i].target == 1).unwrap_or(0);
+                out.core = sane_temp(settings.sensor[pick].current as f64);
+            }
+            if self.sensors_mask != 0 {
+                if let Some(f) = self.get_sensors {
+                    let mut s: NvThermalSensors = zeroed();
+                    s.version = size_of::<NvThermalSensors>() as u32 | (2 << 16);
+                    s.mask = self.sensors_mask;
+                    if f(self.gpu, &mut s) == 0 {
+                        let t = |i: usize| sane_temp(s.temperatures[i] as f64 / 256.0);
+                        if self.blackwell {
+                            // No hotspot on Blackwell through NVAPI;
+                            // [1] is the core, [2] the memory junction.
+                            if out.core.is_none() {
+                                out.core = t(1);
+                            }
+                            out.memory = t(2);
+                        } else {
+                            out.hotspot = t(1);
+                            out.memory = t(if self.rtx40 { 7 } else { 9 });
+                        }
+                    }
+                }
+            }
+            if let Some(reasons) = self.nvml_reasons {
+                let mut bits = 0u64;
+                if reasons(self.nvml_device, &mut bits) == 0 {
+                    out.throttle = Some(nvml_throttle_label(bits));
+                }
+            }
+        }
+        out
+    }
+}
+
+fn nvml_throttle_label(bits: u64) -> Option<&'static str> {
+    // nvmlClocksEventReason bits, most important first.
+    if bits & (0x20 | 0x40) != 0 {
+        Some("Thrm") // software / hardware thermal slowdown
+    } else if bits & (0x4 | 0x200) != 0 {
+        Some("Pwr") // software power cap / board limit
+    } else if bits & (0x8 | 0x80) != 0 {
+        Some("Hw") // hardware slowdown / power brake
+    } else if bits & 0x400 != 0 {
+        Some("VRel") // reliability (voltage) limit
+    } else {
+        // GpuIdle (0x1) and no bits both mean "not limited": show nothing.
+        None
+    }
+}
+
+// -- AMD: ADL PMLog (Vega and newer; older cards show "--") --
+
+type AdlAlloc = unsafe extern "C" fn(i32) -> *mut c_void;
+type AdlMainCreate = unsafe extern "C" fn(AdlAlloc, i32, *mut usize) -> i32;
+type AdlNumAdapters = unsafe extern "C" fn(usize, *mut i32) -> i32;
+type AdlAdapterInfoGet = unsafe extern "C" fn(usize, *mut c_void, i32) -> i32;
+type AdlGcnInfoGet = unsafe extern "C" fn(usize, i32, *mut AdlGcnInfo) -> i32;
+type AdlPmLogDeviceCreate = unsafe extern "C" fn(usize, i32, *mut u32) -> i32;
+type AdlPmLogDeviceDestroy = unsafe extern "C" fn(usize, u32) -> i32;
+type AdlPmLogSupportGet = unsafe extern "C" fn(usize, i32, *mut AdlPmLogSupportInfo) -> i32;
+type AdlPmLogStart =
+    unsafe extern "C" fn(usize, i32, *mut AdlPmLogStartInput, *mut AdlPmLogStartOutput, u32) -> i32;
+type AdlPmLogStop = unsafe extern "C" fn(usize, i32, u32) -> i32;
+type AdlQueryPmLogData = unsafe extern "C" fn(usize, i32, *mut AdlPmLogDataOutput) -> i32;
+type ReadProcessMemoryFn =
+    unsafe extern "system" fn(isize, usize, *mut c_void, usize, *mut usize) -> i32;
+
+#[repr(C)]
+struct AdlAdapterInfo {
+    size: i32,
+    adapter_index: i32,
+    udid: [u8; 256],
+    bus: i32,
+    device: i32,
+    function: i32,
+    vendor_id: i32,
+    adapter_name: [u8; 256],
+    display_name: [u8; 256],
+    present: i32,
+    exist: i32,
+    driver_path: [u8; 256],
+    driver_path_ext: [u8; 256],
+    pnp_string: [u8; 256],
+    os_display_index: i32,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct AdlGcnInfo {
+    cu_count: i32,
+    tex_count: i32,
+    rop_count: i32,
+    asic_family_id: i32,
+    asic_revision_id: i32,
+}
+
+#[repr(C)]
+struct AdlPmLogSupportInfo {
+    sensors: [u16; 256],
+    reserved: [i32; 16],
+}
+
+#[repr(C)]
+struct AdlPmLogStartInput {
+    sensors: [u16; 256],
+    sample_rate: u32,
+    reserved: [i32; 15],
+}
+
+// The native struct is 64 bytes: the logging pointer followed by
+// reserved space the driver may write.
+#[repr(C)]
+struct AdlPmLogStartOutput {
+    logging_address: usize,
+    reserved: [u8; 56],
+}
+
+#[repr(C)]
+struct AdlPmLogData {
+    version: u32,
+    active_sample_rate: u32,
+    last_updated: u64,
+    // [sensor, value] pairs, terminated by sensor 0.
+    values: [u32; 512],
+    reserved: [u32; 256],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct AdlSingleSensorData {
+    supported: i32,
+    value: i32,
+}
+
+#[repr(C)]
+struct AdlPmLogDataOutput {
+    size: i32,
+    sensors: [AdlSingleSensorData; 256],
+}
+
+// PMLog sensor ids (ADL_PMLOG_*).
+const PMLOG_TEMP_EDGE: u16 = 8;
+const PMLOG_TEMP_MEM: u16 = 9;
+const PMLOG_TEMP_HOTSPOT: u16 = 27;
+const PMLOG_TEMP_GFX: u16 = 28;
+const PMLOG_THROTTLER_STATUS: u16 = 35;
+
+unsafe extern "C" fn adl_alloc(size: i32) -> *mut c_void {
+    // ADL keeps these allocations for the life of the context and never
+    // frees them through us, so leak them like LibreHardwareMonitor's
+    // AllocHGlobal callback effectively does.
+    let layout = std::alloc::Layout::from_size_align((size.max(1)) as usize, 16).unwrap();
+    unsafe { std::alloc::alloc_zeroed(layout) as *mut c_void }
+}
+
+struct AmdSensors {
+    context: usize,
+    adapter: i32,
+    device: u32,
+    log_address: usize,
+    readable: bool,
+    started: bool,
+    samples_since_restart_try: u32,
+    start_input: Box<AdlPmLogStartInput>,
+    pm_log_start: AdlPmLogStart,
+    pm_log_stop: AdlPmLogStop,
+    query_data: Option<AdlQueryPmLogData>,
+    read_process_memory: Option<ReadProcessMemoryFn>,
+}
+
+impl AmdSensors {
+    fn init() -> Option<Self> {
+        unsafe {
+            let dll = load_dll("atiadlxx.dll")?;
+            let main_create: AdlMainCreate = proc(dll, "ADL2_Main_Control_Create")?;
+            let num_adapters: AdlNumAdapters = proc(dll, "ADL2_Adapter_NumberOfAdapters_Get")?;
+            let adapter_info_get: AdlAdapterInfoGet = proc(dll, "ADL2_Adapter_AdapterInfo_Get")?;
+            let gcn_info_get: AdlGcnInfoGet = proc(dll, "ADL2_GcnAsicInfo_Get")?;
+            let device_create: AdlPmLogDeviceCreate = proc(dll, "ADL2_Device_PMLog_Device_Create")?;
+            let device_destroy: AdlPmLogDeviceDestroy =
+                proc(dll, "ADL2_Device_PMLog_Device_Destroy")?;
+            let support_get: AdlPmLogSupportGet = proc(dll, "ADL2_Adapter_PMLog_Support_Get")?;
+            let pm_log_start: AdlPmLogStart = proc(dll, "ADL2_Adapter_PMLog_Start")?;
+            let pm_log_stop: AdlPmLogStop = proc(dll, "ADL2_Adapter_PMLog_Stop")?;
+            let query_data: Option<AdlQueryPmLogData> = proc(dll, "ADL2_New_QueryPMLogData_Get");
+
+            let mut context = 0usize;
+            // 1 = only adapters with a display attached.
+            if main_create(adl_alloc, 1, &mut context) != 0 || context == 0 {
+                return None;
+            }
+            let mut count = 0i32;
+            if num_adapters(context, &mut count) != 0 || count <= 0 {
+                return None;
+            }
+            let count = count.min(40) as usize;
+            let mut infos: Vec<AdlAdapterInfo> = (0..count).map(|_| zeroed()).collect();
+            let bytes = (count * size_of::<AdlAdapterInfo>()) as i32;
+            if adapter_info_get(context, infos.as_mut_ptr() as *mut c_void, bytes) != 0 {
+                return None;
+            }
+            // ReadProcessMemory lets a driver-unmapped PMLog block fail
+            // cleanly instead of faulting; load it directly so no extra
+            // windows-crate feature is needed.
+            let read_process_memory = load_dll("kernel32.dll")
+                .and_then(|k| proc::<ReadProcessMemoryFn>(k, "ReadProcessMemory"));
+
+            for info in &infos {
+                let adapter = info.adapter_index;
+                let mut gcn = AdlGcnInfo::default();
+                // PMLog exists on Vega (family 141) and newer.
+                if gcn_info_get(context, adapter, &mut gcn) != 0 || gcn.asic_family_id < 141 {
+                    continue;
+                }
+                let mut device = 0u32;
+                if device_create(context, adapter, &mut device) != 0 || device == 0 {
+                    continue;
+                }
+                let mut support: AdlPmLogSupportInfo = zeroed();
+                if support_get(context, adapter, &mut support) != 0 {
+                    let _ = device_destroy(context, device);
+                    continue;
+                }
+                let supported: Vec<u16> =
+                    support.sensors.iter().copied().take_while(|&s| s != 0).collect();
+                let wanted = [PMLOG_TEMP_EDGE, PMLOG_TEMP_GFX, PMLOG_TEMP_HOTSPOT, PMLOG_TEMP_MEM];
+                if !wanted.iter().any(|w| supported.contains(w)) {
+                    let _ = device_destroy(context, device);
+                    continue;
+                }
+                let mut start_input: Box<AdlPmLogStartInput> = Box::new(zeroed());
+                for (i, s) in supported.iter().enumerate() {
+                    start_input.sensors[i] = *s;
+                }
+                start_input.sample_rate = 1000;
+                let mut output: AdlPmLogStartOutput = zeroed();
+                if pm_log_start(context, adapter, &mut *start_input, &mut output, device) != 0
+                    || output.logging_address == 0
+                {
+                    let _ = device_destroy(context, device);
+                    continue;
+                }
+                let mut me = Self {
+                    context,
+                    adapter,
+                    device,
+                    log_address: output.logging_address,
+                    readable: true,
+                    started: true,
+                    samples_since_restart_try: 0,
+                    start_input,
+                    pm_log_start,
+                    pm_log_stop,
+                    query_data,
+                    read_process_memory,
+                };
+                if me.read().has_temperature() {
+                    return Some(me);
+                }
+                me.shutdown();
+            }
+            None
+        }
+    }
+
+    fn shutdown(&mut self) {
+        unsafe {
+            if self.started {
+                let _ = (self.pm_log_stop)(self.context, self.adapter, self.device);
+                self.started = false;
+                self.readable = false;
+            }
+        }
+    }
+
+    fn restart(&mut self) {
+        unsafe {
+            if self.started && (self.pm_log_stop)(self.context, self.adapter, self.device) == 0 {
+                self.started = false;
+            }
+            let mut output: AdlPmLogStartOutput = zeroed();
+            if (self.pm_log_start)(
+                self.context,
+                self.adapter,
+                &mut *self.start_input,
+                &mut output,
+                self.device,
+            ) == 0
+                && output.logging_address != 0
+            {
+                self.log_address = output.logging_address;
+                self.readable = true;
+                self.started = true;
+            }
+        }
+    }
+
+    // Raw PMLog sensor value by id, from the shared logging block when
+    // it is readable, else from the older QueryPMLogData call.
+    fn sensor_values(&mut self) -> Vec<(u16, u32)> {
+        let mut out = Vec::new();
+        unsafe {
+            if self.readable {
+                if let Some(rpm) = self.read_process_memory {
+                    let mut data: AdlPmLogData = zeroed();
+                    // (HANDLE)-1 is the current-process pseudo-handle.
+                    let ok = rpm(
+                        -1,
+                        self.log_address,
+                        &mut data as *mut AdlPmLogData as *mut c_void,
+                        size_of::<AdlPmLogData>(),
+                        null_mut(),
+                    );
+                    if ok != 0 {
+                        for pair in data.values.chunks_exact(2) {
+                            if pair[0] == 0 {
+                                break;
+                            }
+                            out.push((pair[0] as u16, pair[1]));
+                        }
+                        return out;
+                    }
+                    // The driver dropped the block (reset/crash); do
+                    // not touch that address again. Restart PMLog for
+                    // a fresh block, at most every ~10 samples.
+                    self.readable = false;
+                }
+            }
+            if !self.readable {
+                self.samples_since_restart_try += 1;
+                if self.samples_since_restart_try >= 10 {
+                    self.samples_since_restart_try = 0;
+                    self.restart();
+                }
+            }
+            if let Some(query) = self.query_data {
+                let mut od8: AdlPmLogDataOutput = zeroed();
+                if query(self.context, self.adapter, &mut od8) == 0 {
+                    for (i, s) in od8.sensors.iter().enumerate() {
+                        if s.supported != 0 {
+                            out.push((i as u16, s.value as u32));
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn read(&mut self) -> SensorReading {
+        let values = self.sensor_values();
+        let get = |id: u16| values.iter().find(|(s, _)| *s == id).map(|(_, v)| *v);
+        let temp = |id: u16| get(id).and_then(|v| sane_temp(v as f64));
+        let mut out = SensorReading {
+            core: temp(PMLOG_TEMP_EDGE).or_else(|| temp(PMLOG_TEMP_GFX)),
+            hotspot: temp(PMLOG_TEMP_HOTSPOT),
+            memory: temp(PMLOG_TEMP_MEM),
+            throttle: None,
+        };
+        if let Some(status) = get(PMLOG_THROTTLER_STATUS) {
+            out.throttle = Some(amd_throttle_label(status, &get));
+        }
+        out
+    }
+}
+
+fn amd_throttle_label(status: u32, get: &dyn Fn(u16) -> Option<u32>) -> Option<&'static str> {
+    if status == 0 {
+        return None;
+    }
+    // The throttler-status bit meanings are not documented in the ADL
+    // headers, so name the reason from the PMLOG_THROTTLER_*_PERCENTAGE
+    // sensors instead: 100% means that limit is the binding one.
+    // 52..=63 temperature, 64..=66 TDC (current), 67..=70 PPT (power).
+    let at_limit = |ids: std::ops::RangeInclusive<u16>| {
+        ids.filter_map(|id| get(id)).any(|v| v >= 100)
+    };
+    if at_limit(52..=63) {
+        Some("Thrm")
+    } else if at_limit(67..=70) {
+        Some("Pwr")
+    } else if at_limit(64..=66) {
+        Some("Hw")
+    } else {
+        // Throttling, but the driver does not say why (older ADL has
+        // no percentage sensors).
+        Some("Lim")
+    }
+}
+
+// -- Intel: IGCL power telemetry (no hotspot exists) --
+
+type CtlInit = unsafe extern "C" fn(*mut CtlInitArgs, *mut usize) -> i32;
+type CtlEnumerateDevices = unsafe extern "C" fn(usize, *mut u32, *mut usize) -> i32;
+type CtlPowerTelemetryGet = unsafe extern "C" fn(usize, *mut CtlPowerTelemetry) -> i32;
+
+#[repr(C)]
+struct CtlInitArgs {
+    size: u32,
+    version: u8,
+    app_version: u32,
+    flags: u32,
+    supported_version: u32,
+    application_uid: [u8; 16],
+}
+
+// Layout per Intel's igcl_api.h: C bool is one byte. (The C# copy in
+// LibreHardwareMonitor marshals bool as four bytes, which only shifts
+// fields after the limited flags; the header is authoritative here.)
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct CtlTelemetryItem {
+    supported: u8,
+    units: i32,
+    data_type: i32,
+    // The C union is 8-byte aligned; storing it as u64 keeps the
+    // field offsets identical to igcl_api.h.
+    value: u64,
+}
+
+impl CtlTelemetryItem {
+    fn as_f64(&self) -> Option<f64> {
+        if self.supported == 0 {
+            return None;
+        }
+        // ctl_data_type_t: 8 = float, 9 = double, others integers.
+        let bytes = self.value.to_le_bytes();
+        let v = match self.data_type {
+            8 => f32::from_le_bytes(bytes[..4].try_into().ok()?) as f64,
+            9 => f64::from_le_bytes(bytes),
+            4 => i32::from_le_bytes(bytes[..4].try_into().ok()?) as f64,
+            5 => u32::from_le_bytes(bytes[..4].try_into().ok()?) as f64,
+            6 => i64::from_le_bytes(bytes) as f64,
+            7 => self.value as f64,
+            _ => return None,
+        };
+        Some(v)
+    }
+}
+
+#[repr(C)]
+struct CtlPsuInfo {
+    supported: u8,
+    psu_type: i32,
+    energy_counter: CtlTelemetryItem,
+    voltage: CtlTelemetryItem,
+}
+
+#[repr(C)]
+struct CtlPowerTelemetry {
+    size: u32,
+    version: u8,
+    time_stamp: CtlTelemetryItem,
+    gpu_energy_counter: CtlTelemetryItem,
+    gpu_voltage: CtlTelemetryItem,
+    gpu_clock: CtlTelemetryItem,
+    gpu_temperature: CtlTelemetryItem,
+    global_activity: CtlTelemetryItem,
+    render_compute_activity: CtlTelemetryItem,
+    media_activity: CtlTelemetryItem,
+    gpu_power_limited: u8,
+    gpu_temperature_limited: u8,
+    gpu_current_limited: u8,
+    gpu_voltage_limited: u8,
+    gpu_utilization_limited: u8,
+    vram_energy_counter: CtlTelemetryItem,
+    vram_voltage: CtlTelemetryItem,
+    vram_clock: CtlTelemetryItem,
+    vram_effective_clock: CtlTelemetryItem,
+    vram_read_bandwidth_counter: CtlTelemetryItem,
+    vram_write_bandwidth_counter: CtlTelemetryItem,
+    vram_temperature: CtlTelemetryItem,
+    vram_power_limited: u8,
+    vram_temperature_limited: u8,
+    vram_current_limited: u8,
+    vram_voltage_limited: u8,
+    vram_utilization_limited: u8,
+    total_card_energy_counter: CtlTelemetryItem,
+    psu: [CtlPsuInfo; 5],
+    fan_speed: [CtlTelemetryItem; 5],
+    gpu_vr_temp: CtlTelemetryItem,
+    vram_vr_temp: CtlTelemetryItem,
+    sa_vr_temp: CtlTelemetryItem,
+    gpu_effective_clock: CtlTelemetryItem,
+    gpu_over_voltage_percent: CtlTelemetryItem,
+    gpu_power_percent: CtlTelemetryItem,
+    gpu_temperature_percent: CtlTelemetryItem,
+    vram_read_bandwidth: CtlTelemetryItem,
+    vram_write_bandwidth: CtlTelemetryItem,
+}
+
+struct IntelSensors {
+    device: usize,
+    telemetry_get: CtlPowerTelemetryGet,
+}
+
+impl IntelSensors {
+    fn init() -> Option<Self> {
+        unsafe {
+            let dll = load_dll("ControlLib.dll")?;
+            let ctl_init: CtlInit = proc(dll, "ctlInit")?;
+            let enumerate: CtlEnumerateDevices = proc(dll, "ctlEnumerateDevices")?;
+            let telemetry_get: CtlPowerTelemetryGet = proc(dll, "ctlPowerTelemetryGet")?;
+            let mut args: CtlInitArgs = zeroed();
+            args.size = size_of::<CtlInitArgs>() as u32;
+            args.version = 0;
+            args.app_version = (1 << 16) | 1; // IGCL 1.1
+            args.flags = 1; // CTL_INIT_FLAG_USE_LEVEL_ZERO, needed for telemetry
+            let mut api = 0usize;
+            if ctl_init(&mut args, &mut api) != 0 || api == 0 {
+                return None;
+            }
+            let mut count = 0u32;
+            if enumerate(api, &mut count, null_mut()) != 0 || count == 0 {
+                return None;
+            }
+            let mut devices = vec![0usize; count.min(64) as usize];
+            count = devices.len() as u32;
+            if enumerate(api, &mut count, devices.as_mut_ptr()) != 0 {
+                return None;
+            }
+            for device in devices.into_iter().take(count as usize) {
+                if device == 0 {
+                    continue;
+                }
+                let me = Self { device, telemetry_get };
+                if me.read().has_temperature() {
+                    return Some(me);
+                }
+            }
+            None
+        }
+    }
+
+    fn read(&self) -> SensorReading {
+        let mut out = SensorReading::default();
+        unsafe {
+            let mut t: CtlPowerTelemetry = zeroed();
+            t.size = size_of::<CtlPowerTelemetry>() as u32;
+            t.version = 1;
+            if (self.telemetry_get)(self.device, &mut t) != 0 {
+                return out;
+            }
+            out.core = t.gpu_temperature.as_f64().and_then(sane_temp);
+            out.memory = t.vram_temperature.as_f64().and_then(sane_temp);
+            // Intel exposes no hotspot temperature.
+            out.throttle = Some(if t.gpu_temperature_limited != 0 || t.vram_temperature_limited != 0 {
+                Some("Thrm")
+            } else if t.gpu_power_limited != 0 || t.vram_power_limited != 0 {
+                Some("Pwr")
+            } else if t.gpu_current_limited != 0 || t.vram_current_limited != 0 {
+                Some("Hw")
+            } else if t.gpu_voltage_limited != 0 || t.vram_voltage_limited != 0 {
+                Some("VRel")
+            } else {
+                // Utilization-limited is just idle: show nothing.
+                None
+            });
+        }
+        out
+    }
+}
+
+enum SensorBackend {
+    Untried,
+    Unavailable,
+    Nvidia(NvidiaSensors),
+    Amd(Box<AmdSensors>),
+    Intel(IntelSensors),
+}
+
+impl SensorBackend {
+    fn read(&mut self) -> SensorReading {
+        match self {
+            SensorBackend::Nvidia(s) => s.read(),
+            SensorBackend::Amd(s) => s.read(),
+            SensorBackend::Intel(s) => s.read(),
+            _ => SensorReading::default(),
+        }
+    }
+
+    fn shutdown(&mut self) {
+        if let SensorBackend::Amd(s) = self {
+            s.shutdown();
+        }
+    }
+}
+
+fn init_sensor_backend() -> SensorBackend {
+    if let Some(s) = NvidiaSensors::init() {
+        return SensorBackend::Nvidia(s);
+    }
+    if let Some(s) = AmdSensors::init() {
+        return SensorBackend::Amd(Box::new(s));
+    }
+    if let Some(s) = IntelSensors::init() {
+        return SensorBackend::Intel(s);
+    }
+    SensorBackend::Unavailable
+}
+
+fn sample_sensors(m: &mut Metrics) {
+    if matches!(m.sensors, SensorBackend::Untried) {
+        m.sensors = init_sensor_backend();
+    }
+    m.sensor_reading = m.sensors.read();
+}
+
+fn shutdown_sensors() {
+    if let Ok(mut m) = METRICS.lock() {
+        m.sensors.shutdown();
+    }
+}
+
+// After a config reload, let a failed backend probe retry (driver
+// installed, GPU appeared) instead of staying "--" until restart.
+fn retry_sensors() {
+    if let Ok(mut m) = METRICS.lock() {
+        if matches!(m.sensors, SensorBackend::Unavailable) {
+            m.sensors = SensorBackend::Untried;
+        }
+    }
+}
+
+// Layouts cross-checked against LibreHardwareMonitor's interop structs
+// and Intel's igcl_api.h (compiled sizes: telemetry 1024 bytes, GPU
+// temperature at offset 104, VRAM temperature at 352).
+const _: () = {
+    assert!(size_of::<NvThermalSettings>() == 68);
+    assert!(size_of::<NvThermalSensors>() == 168);
+    assert!(size_of::<AdlAdapterInfo>() == 1572);
+    assert!(size_of::<AdlPmLogData>() == 16 + 2048 + 1024);
+    assert!(size_of::<AdlPmLogDataOutput>() == 4 + 256 * 8);
+    assert!(size_of::<CtlInitArgs>() == 36);
+    assert!(size_of::<CtlTelemetryItem>() == 24);
+    assert!(size_of::<CtlPsuInfo>() == 56);
+    assert!(size_of::<CtlPowerTelemetry>() == 1024);
+    assert!(std::mem::offset_of!(CtlPowerTelemetry, gpu_temperature) == 104);
+    assert!(std::mem::offset_of!(CtlPowerTelemetry, vram_temperature) == 352);
+    assert!(std::mem::offset_of!(CtlPowerTelemetry, gpu_power_limited) == 200);
+};
 
 fn ensure_sampled(cfg: &Config, now: u64, freq: u64) {
     let mut m = METRICS.lock().unwrap();
@@ -1192,6 +2078,9 @@ fn ensure_sampled(cfg: &Config, now: u64, freq: u64) {
         }
         if cfg.show_vram {
             sample_vram(&mut m);
+        }
+        if cfg.wants_sensors() {
+            sample_sensors(&mut m);
         }
     }
 }
@@ -1209,7 +2098,7 @@ fn vram_text(cfg: &Config, now: u64, freq: u64) -> String {
 }
 
 fn gpu_cpu_text(cfg: &Config, now: u64, freq: u64) -> String {
-    if !cfg.show_cpu && !cfg.show_gpu {
+    if !cfg.show_cpu && !cfg.show_gpu && !cfg.wants_sensors() {
         return String::new();
     }
     ensure_sampled(cfg, now, freq);
@@ -1219,6 +2108,33 @@ fn gpu_cpu_text(cfg: &Config, now: u64, freq: u64) -> String {
         match m.gpu {
             Some(v) => out.push_str(&format!(" \u{E001} {:>2}%", v)),
             None => out.push_str(" \u{E001} --%"),
+        }
+    }
+    // Temperatures and throttle reason sit between GPU% and CPU%. The
+    // temperatures form one space-separated group (62° ↑71° 84°); the
+    // hotspot carries an up arrow, mirroring the min FPS down arrow.
+    let r = m.sensor_reading;
+    let mut first_temp = true;
+    for (show, value, arrow) in [
+        (cfg.show_gpu_temp, r.core, ""),
+        (cfg.show_hotspot_temp, r.hotspot, "\u{2191}"),
+        (cfg.show_memory_temp, r.memory, ""),
+    ] {
+        if show {
+            let lead = if first_temp { " \u{E001} " } else { " " };
+            first_temp = false;
+            match value {
+                Some(v) => out.push_str(&format!("{lead}{arrow}{:>2}\u{00B0}", v)),
+                None => out.push_str(&format!("{lead}{arrow}--\u{00B0}")),
+            }
+        }
+    }
+    if cfg.show_throttle {
+        match r.throttle {
+            // No limit active: show nothing at all.
+            Some(None) => {}
+            Some(Some(label)) => out.push_str(&format!(" \u{E001} \u{E006}{label}\u{E007}")),
+            None => out.push_str(" \u{E001} \u{E006}--\u{E007}"),
         }
     }
     if cfg.show_cpu {
@@ -2145,6 +3061,7 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut PWSTR) {
 
     match EtwSession::start() {
         Ok(session) => {
+            shutdown_sensors();
             if let Ok(mut s) = etw_session().lock() {
                 *s = Some(session);
             }
@@ -2238,6 +3155,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 }
                 MENU_RELOAD => {
                     if let Ok(mut c) = config().lock() { *c = load_config(); }
+                    retry_sensors();
                     if let Ok(mut t) = LAST_RENDER_KEY.lock() { t.clear(); }
                     if let Ok(mut p) = LAST_RECT.lock() { *p = (i32::MIN, i32::MIN, 0, 0); }
                     update_overlay(hwnd);
@@ -2256,6 +3174,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             let _ = UnregisterHotKey(hwnd, HOTKEY_EXIT);
             let data = tray_data(hwnd);
             let _ = Shell_NotifyIconW(NIM_DELETE, &data);
+            shutdown_sensors();
             if let Ok(mut s) = etw_session().lock() {
                 if let Some(mut session) = s.take() {
                     session.stop();
@@ -2323,7 +3242,8 @@ fn main() {
     let local_etw = unsafe { IsUserAnAdmin().as_bool() }
         && match EtwSession::start() {
             Ok(session) => {
-                if let Ok(mut s) = etw_session().lock() {
+                shutdown_sensors();
+            if let Ok(mut s) = etw_session().lock() {
                     *s = Some(session);
                 }
                 true
